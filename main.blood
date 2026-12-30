@@ -19,7 +19,7 @@ pub extern service X11 {
 /// Results kept per query. Beyond this the list is noise; the panel shows nine.
 const MAX_RESULTS: u64 = 24u64
 
-@derive(Clone, Show)
+@derive(Show)
 enum Msg {
     /// The signal fd became readable; the daemon loop drains it.
     Woke
@@ -113,7 +113,7 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
         s.query,
         s.rows.view_of(),
         s.selected,
-        { t => Msg.Query { text: move t } },
+        { move t => Msg.Query { text: move t } },
         { i => Msg.Pick { index: i } },
     )
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Dismiss)
@@ -163,7 +163,10 @@ fn activate(s: State) needs { std.sys.Process, std.sys.Env } {
     let kind = s.rows[s.selected].kind
     if kind is .Calc { return }
     if kind is .Web {
-        let _ = try { quick.exec.open_web(s.query.trim())? } catch { std.sys.IoError { .. } => () }
+        // `exec.plan` turns a `.Web` item's action into a search URL, so the
+        // raw query is what goes in.
+        let web = quick.catalog.Item.new(.Web, "web", "", s.query.trim().clone(), "")
+        let _ = try { quick.exec.launch(web)? } catch { std.sys.IoError { .. } => () }
         return
     }
     let ix = s.picks[s.selected]
@@ -272,7 +275,7 @@ priv fn read_pid() -> u64 needs { std.sys.Env, std.sys.Fs } {
     std.num.parse_u64(text.trim()) ?? 0u64
 }
 
-priv fn write_pid() needs { std.sys.Env, std.sys.Fs } {
+priv fn write_pid() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = try { std.sys.write_text(pid_path(), "${std.sys.Process.pid()}\n")? } catch {
         std.sys.IoError { .. } => ()
     }
@@ -288,7 +291,7 @@ pub fn main() -> u8 {
                 try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
             }
             "toggle" => if toggle() { 0u8 } else {
-                let _ = try { std.sys.Stdio.eprintln("quick: no daemon running") }
+                std.sys.Stdio.eprintln("quick: no daemon running")
                 1u8
             }
             "install" => {
@@ -298,7 +301,7 @@ pub fn main() -> u8 {
             }
             "uninstall" => if quick.install.uninstall() { 0u8 } else { 1u8 }
             _ => {
-                let _ = try { std.sys.Stdio.write_out("usage: quick daemon|toggle|install|uninstall\n") }
+                let _ = try { std.sys.Stdio.write_out("usage: quick daemon|toggle|install|uninstall\n")? } catch { std.sys.IoError { .. } => () }
                 2u8
             }
         }

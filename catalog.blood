@@ -36,25 +36,65 @@ pub struct Item {
     pub subtitle: str
     /// What `exec` acts on: a command line for apps, a path for files.
     pub action: str
-    /// `title` lowercased, plus any extra match text (keywords, wm class),
-    /// space-separated. Matching reads only this.
-    pub haystack: str
-    /// Set of characters present in `haystack`; see `mask_of`.
+    /// `title` lowercased. This is the primary match field.
+    pub name: str
+    /// Secondary match text — `.desktop` keywords, generic name, WM class —
+    /// lowercased and space-separated.
+    ///
+    /// Kept apart from `name` deliberately. Folding the two together makes a
+    /// hidden-keyword hit score exactly like a name hit, which is the reason
+    /// macOS Spotlight surfaces Stocks when you type "Calculator". A match here
+    /// may never outrank a match on `name`; see `quick.rank`.
+    pub extra: str
+    /// Word initials of `title`, so "Visual Studio Code" yields "vsc". An
+    /// initialism has to be matched explicitly: a position-scored fuzzy matcher
+    /// cancels its word-boundary bonus against gap penalties and will rank a
+    /// tight irrelevant match above the acronym the user meant.
+    pub initials: str
+    /// Characters present across `name` and `extra`; see `mask_of`.
     pub mask: u64
     /// Launch under a terminal emulator.
     pub terminal: bool = false
 }
 
-/// Builds an item, computing the haystack and mask once at index time so the
-/// per-keystroke path never lowercases anything.
+/// Builds an item, precomputing everything the per-keystroke path needs so
+/// ranking never lowercases or allocates.
 pub fn Item.new(kind: Kind, move title: str, move subtitle: str, move action: str, extra: str) -> Item {
-    let hay = std.text.ascii_lower_str(title)
-    if !extra.is_empty() {
-        hay.push(" ")
-        hay.push(std.text.ascii_lower_str(extra))
+    let name = std.text.ascii_lower_str(title)
+    let extra_lower = std.text.ascii_lower_str(extra)
+    let initials = initials_of(name)
+    let mask = mask_of(name) | mask_of(extra_lower)
+    Item {
+        kind
+        title: move title
+        subtitle: move subtitle
+        action: move action
+        name: move name
+        extra: move extra_lower
+        initials: move initials
+        mask
     }
-    let mask = mask_of(hay)
-    Item { kind, title: move title, subtitle: move subtitle, action: move action, haystack: move hay, mask }
+}
+
+/// First letter of each word of an already-lowercased string. Words break on
+/// spaces, `-`, `_` and `.`, which covers both "Visual Studio Code" and
+/// "gnome-control-center".
+pub fn initials_of(lowered: str) -> str {
+    let out = ""
+    let at_break = true
+    let i: u64 = 0u64
+    while i < lowered.len() {
+        let c = lowered.byte(i)
+        let is_break = c == 32u8 || c == 45u8 || c == 95u8 || c == 46u8
+        if is_break {
+            at_break = true
+        } else {
+            if at_break { out.push(lowered[i..i + 1u64].clone()) }
+            at_break = false
+        }
+        i += 1u64
+    }
+    out
 }
 
 /// Bit 0..25 for `a`..`z`, bit 26..35 for `0`..`9`, bit 36 for anything else.
@@ -100,9 +140,26 @@ test "a mask admits only subsets" {
     assert mask_admits(fire, 0u64)
 }
 
-test "an item lowercases its haystack and folds in extra match text" {
+test "an item keeps its name and its secondary text apart" {
     let it = Item.new(.App, "Firefox", "Web Browser", "firefox %u", "Browser Internet")
     assert it.title == "Firefox"
-    assert it.haystack == "firefox browser internet"
+    assert it.name == "firefox"
+    assert it.extra == "browser internet"
+    // The mask spans both, so the rejection pass never drops a keyword hit.
     assert mask_admits(it.mask, mask_of("internet"))
+}
+
+test "initials come from word starts, including hyphens and dots" {
+    assert initials_of("visual studio code") == "vsc"
+    assert initials_of("gnome-control-center") == "gcc"
+    assert initials_of("firefox") == "f"
+    assert initials_of("org.gnome.nautilus") == "ogn"
+    assert initials_of("") == ""
+    // Runs of separators must not emit empty words.
+    assert initials_of("a  b") == "ab"
+}
+
+test "an item precomputes its initials" {
+    let it = Item.new(.App, "Visual Studio Code", "", "code", "")
+    assert it.initials == "vsc"
 }

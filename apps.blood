@@ -295,8 +295,10 @@ test "a normal entry parses into a launchable item" {
     assert p.try_exec == "firefox"
     assert !p.item.terminal
     // Keywords and the WM class join the haystack, so "internet" finds it.
-    assert p.item.haystack.contains("internet")
-    assert p.item.haystack.contains("browser")
+    assert p.item.extra.contains("internet")
+    assert p.item.extra.contains("browser")
+    // The name stays clean, so a keyword can never score like a name.
+    assert p.item.name == "firefox"
 }
 
 test "a localized name wins when its locale is preferred" {

@@ -1,0 +1,198 @@
+/// The home-directory filename index, per §6.2 of the design: one `Item` per
+/// file and folder under `$HOME`, titled by basename and acted on by path.
+///
+/// `should_skip` is pure so every exclusion rule gets a test without a tree;
+/// `scan` adds only the walk, which `std.sys.MemFs` covers in-memory.
+namespace quick.files
+
+/// Directory names that are never worth indexing: dependency trees, build
+/// output and package caches. Large, generated, and nothing a human searches
+/// for by name. Dotted names are handled separately, which is why `.venv`,
+/// `.git` and `.cache` are absent here.
+priv fn is_excluded_dir(name: str) -> bool {
+    match name {
+        "node_modules" | "__pycache__" | "venv" | "target" | "build" | "dist" | "vendor" | "snap" => true
+        _ => false
+    }
+}
+
+/// Whether the walk drops this entry. A skipped directory is not descended
+/// into either, so one name prunes a whole subtree.
+pub fn should_skip(name: str, is_dir: bool) -> bool {
+    // Dotted entries are config, state and caches on both sides: a launcher
+    // offering `.bashrc` or anything under `.cache` is offering noise.
+    if name.starts_with(".") { return true }
+    is_dir && is_excluded_dir(name)
+}
+
+/// Walks `root` depth-first over an explicit stack of directories — a 200-deep
+/// source tree must not cost 200 native frames — indexing files and folders
+/// alike: the folder itself is as findable as what is in it.
+///
+/// Symlinks are neither indexed nor followed, which is also what bounds cycles:
+/// without link traversal the tree is a tree.
+///
+/// Unreadable directories are skipped rather than fatal, so one `chmod 000`
+/// deep in `$HOME` cannot empty the index.
+///
+/// ponytail: the only guard against a pathological tree is `max_items`, a flat
+/// count. A single directory with a million entries is still listed in full
+/// before the cap trips, and the walk has no time budget and no depth limit.
+/// Add a depth cap or a deadline only if a real `$HOME` ever hangs the daemon.
+pub fn scan(root: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<quick.catalog.Item> = []
+    if max_items == 0u64 { return out }
+
+    let stack: Vec<str> = []
+    stack.push(root.clone())
+    while stack.len() > 0u64 {
+        let dir = stack.pop() ?? ""
+        let entries = std.sys.Fs.list(dir) ?? []
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let name = entries[i].name.clone()
+            let kind = entries[i].kind
+            i += 1u64
+            if kind is .Symlink { continue }
+            let is_dir = kind is .Dir
+            if should_skip(name, is_dir) { continue }
+
+            let path = std.path.join(dir, name)
+            let k: quick.catalog.Kind = if is_dir { .Folder } else { .File }
+            // No extra match text: folding the full path into the haystack would
+            // set nearly every bit of the presence mask for deep entries, which
+            // is exactly the cheap rejection ranking depends on.
+            out.push(quick.catalog.Item.new(k, move name, path.clone(), path.clone(), ""))
+            if out.len() >= max_items { return out }
+            if is_dir { stack.push(move path) }
+        }
+    }
+    out
+}
+
+/// Position of the item titled `title`, or `std.u64.MAX`.
+priv fn index_of_title(items: [quick.catalog.Item], title: str) -> u64 {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].title == title { return i }
+        i += 1u64
+    }
+    std.u64.MAX
+}
+
+test "a dotted name is skipped whether it is a file or a directory" {
+    assert should_skip(".bashrc", false)
+    assert should_skip(".cache", true)
+    assert should_skip(".venv", true)
+    assert !should_skip("notes.md", false)
+    assert !should_skip("projects", true)
+}
+
+test "every excluded directory name is excluded, and only as a directory" {
+    assert should_skip("node_modules", true)
+    assert should_skip("__pycache__", true)
+    assert should_skip("venv", true)
+    assert should_skip("target", true)
+    assert should_skip("build", true)
+    assert should_skip("dist", true)
+    assert should_skip("vendor", true)
+    assert should_skip("snap", true)
+    // The list names directories; a file that happens to be called `build` is
+    // a real file someone may want to open.
+    assert !should_skip("build", false)
+    assert !should_skip("buildings", true)
+}
+
+test "a nested file is indexed by basename, with its full path to act on" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/projects/quick")?
+        std.sys.write_text("/home/u/projects/quick/notes.md", "hi")?
+        let items = scan("/home/u", 100u64)?
+        let at = index_of_title(items.view_of(), "notes.md")
+        assert at != std.u64.MAX
+        assert items[at].subtitle == "/home/u/projects/quick/notes.md"
+        assert items[at].action == "/home/u/projects/quick/notes.md"
+        // The haystack is the basename alone, lowercased by `Item.new`.
+        assert items[at].name == "notes.md"
+    }
+}
+
+test "folders index as Folder and files as File" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/docs")?
+        std.sys.write_text("/r/docs/a.txt", "a")?
+        let items = scan("/r", 100u64)?
+        assert items.len() == 2u64
+        let d = index_of_title(items.view_of(), "docs")
+        let f = index_of_title(items.view_of(), "a.txt")
+        assert d != std.u64.MAX && f != std.u64.MAX
+        assert items[d].kind == quick.catalog.Kind.Folder
+        assert items[f].kind == quick.catalog.Kind.File
+    }
+}
+
+test "excluded directories are pruned whole, with their contents" {
+    provide { std.sys.MemFs } {
+        let pruned: Vec<str> = ["node_modules", "__pycache__", "venv", "target", "build", "dist", "vendor", "snap", ".venv", ".config"]
+        let i: u64 = 0u64
+        while i < pruned.len() {
+            let dir = std.path.join("/r", pruned[i])
+            i += 1u64
+            std.sys.Fs.make_dir_all(std.path.join(dir, "inner"))?
+            std.sys.write_text(std.path.join(dir, "inner/leaf"), "x")?
+        }
+        std.sys.write_text("/r/.bashrc", "x")?
+        std.sys.write_text("/r/keep.txt", "k")?
+        let items = scan("/r", 1000u64)?
+        // Only `keep.txt` survives: every other root entry is pruned, and
+        // nothing below a pruned directory is reachable.
+        assert items.len() == 1u64
+        assert items[0].title == "keep.txt"
+    }
+}
+
+test "the cap stops the walk instead of hanging on a huge tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/a/b/c/d")?
+        std.sys.write_text("/r/f1", "1")?
+        std.sys.write_text("/r/f2", "2")?
+        std.sys.write_text("/r/f3", "3")?
+        std.sys.write_text("/r/a/f4", "4")?
+        assert scan("/r", 3u64)?.len() == 3u64
+        assert scan("/r", 1u64)?.len() == 1u64
+        assert scan("/r", 0u64)?.len() == 0u64
+        // The uncapped count is the yardstick: the cap is a cut, not a filter.
+        assert scan("/r", 1000u64)?.len() == 8u64
+    }
+}
+
+test "a symlink is neither indexed nor followed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/real")?
+        std.sys.write_text("/r/real/x.txt", "x")?
+        std.sys.Fs.symlink("/r/real", "/r/link")?
+        let items = scan("/r", 100u64)?
+        // `real` and `x.txt`, and no second copy reached through `link`.
+        assert items.len() == 2u64
+        assert index_of_title(items.view_of(), "link") == std.u64.MAX
+        assert index_of_title(items.view_of(), "x.txt") != std.u64.MAX
+    }
+}
+
+test "a self-referential symlink cannot make the walk loop" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/d")?
+        std.sys.Fs.symlink("/r", "/r/d/up")?
+        assert scan("/r", 100u64)?.len() == 1u64
+    }
+}
+
+test "an unreadable or missing directory is skipped, never fatal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/a.txt", "a")?
+        // A root that does not exist yields nothing rather than failing.
+        assert scan("/missing", 100u64)?.len() == 0u64
+        assert scan("/r", 100u64)?.len() == 1u64
+    }
+}

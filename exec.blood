@@ -1,0 +1,366 @@
+/// Turning an `Item` into a running process.
+///
+/// Everything that decides *what* to run is pure: `argv_of` splits a command
+/// line, `web_url` builds a search URL, and `plan` turns an item plus the two
+/// environment choices it depends on into the exact argv. `launch` is then only
+/// the spawn, so §9 of the design is asserted as data without a display, a
+/// shell or a child process anywhere near the tests.
+namespace quick.exec
+
+/// Uppercase nibbles for percent-encoding.
+priv const HEX: str = "0123456789ABCDEF"
+
+/// Splits a command line into argv the way a shell does for the cases a
+/// `.desktop` `Exec` key or a typed command actually contains: runs of spaces
+/// and tabs separate, `"` and `'` quote, and `\` escapes one character outside
+/// single quotes.
+///
+/// A `.desktop` file is data we did not write, so an unterminated quote is
+/// treated as closed at end-of-string rather than dropping the entry: a
+/// launcher that silently loses an app is worse than one that runs a slightly
+/// mis-split command.
+pub fn argv_of(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    // A token exists even when empty, so `""` yields one empty argument.
+    let started = false
+    // 0 outside quotes, else the quote byte that has to close.
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < command.len() {
+        let c = command.byte(i)
+        i += 1u64
+        if quote == 39u8 {
+            // Single quotes are literal; even `\` has no meaning inside them.
+            if c == 39u8 { quote = 0u8 } else { cur.push_byte(c) }
+            continue
+        }
+        if c == 92u8 && i < command.len() {
+            // A trailing backslash has nothing to escape, so it falls through
+            // and is kept as an ordinary character.
+            cur.push_byte(command.byte(i))
+            i += 1u64
+            started = true
+            continue
+        }
+        if quote == 34u8 {
+            if c == 34u8 { quote = 0u8 } else { cur.push_byte(c) }
+            continue
+        }
+        if c == 39u8 || c == 34u8 {
+            quote = c
+            started = true
+            continue
+        }
+        if c == 32u8 || c == 9u8 {
+            if started {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+                started = false
+            }
+            continue
+        }
+        cur.push_byte(c)
+        started = true
+    }
+    if started { out.push(cur.to_str() ?? "") }
+    out
+}
+
+/// Percent-encodes `s` per RFC 3986: everything but the unreserved set becomes
+/// `%XX`. Multi-byte characters are encoded byte by byte, which is what makes
+/// the result pure ASCII and `to_str` infallible.
+priv fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1u64
+        let unreserved = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+            continue
+        }
+        out.push_byte(37u8)
+        out.push_byte(HEX.byte(c.to_u64() >> 4u64))
+        out.push_byte(HEX.byte(c.to_u64() & 15u64))
+    }
+    out.to_str() ?? ""
+}
+
+/// The search URL for the last-resort web row.
+pub fn web_url(query: str) -> str {
+    "https://duckduckgo.com/?q=${percent_encode(query)}"
+}
+
+/// Terminal emulators to try for `Terminal=true` entries, most preferred
+/// first. `$TERMINAL` wins when the user set it; the rest is the Debian
+/// alternative followed by the emulators actually shipped on a GNOME or KDE
+/// desktop, with `xterm` as the floor.
+///
+/// Which of these exists is answered by trying to spawn them rather than by
+/// probing `$PATH`, so `launch` needs no filesystem access.
+pub fn terminals(env_terminal: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !env_terminal.is_empty() { out.push(env_terminal.clone()) }
+    out.push("x-terminal-emulator")
+    out.push("gnome-terminal")
+    out.push("konsole")
+    out.push("xterm")
+    out
+}
+
+/// `$SHELL` or the POSIX floor, which is what `.Command` runs under.
+pub fn shell_of(env_shell: str) -> str {
+    if env_shell.is_empty() { "/bin/sh" } else { env_shell.clone() }
+}
+
+/// Argv for an item, given the terminal and shell `launch` resolved from the
+/// environment. Empty means "nothing to spawn".
+pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
+    match it.kind {
+        // The panel copies the result to the clipboard instead.
+        .Calc => []
+        // A settings panel is an ordinary command line, same as an app.
+        .App | .Setting => {
+            let argv = argv_of(it.action)
+            if !it.terminal || argv.len() == 0u64 { return argv }
+            // `-e` is the one spelling every emulator in `terminals` accepts.
+            let wrapped: Vec<str> = [term.clone(), "-e"]
+            let i: u64 = 0u64
+            while i < argv.len() {
+                wrapped.push(argv[i].clone())
+                i += 1u64
+            }
+            wrapped
+        }
+        // `xdg-open` picks the file manager for a folder too, so both kinds
+        // route through the user's own associations rather than a guess.
+        .File | .Folder => ["xdg-open", it.action.clone()]
+        .Command => [shell.clone(), "-c", it.action.clone()]
+        .Web => ["xdg-open", web_url(it.action)]
+    }
+}
+
+/// Spawns `argv` in its own session with no stdio, then disowns it: a new
+/// session plus `detach` is what makes a launched app survive the daemon
+/// exiting. An empty argv is a no-op, not an error.
+priv fn spawn_detached(argv: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0u64 { return }
+    let cmd = std.sys.command(argv[0])
+    let i: u64 = 1u64
+    while i < argv.len() {
+        cmd.args.push(argv[i].clone())
+        i += 1u64
+    }
+    // Null stdio: the child must not hold the daemon's descriptors open, and
+    // anything it prints would land in the daemon's log for no one to read.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value } => (),
+        // Windows-only; the child handle comes back untouched, so kill it
+        // rather than leak it.
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error } } => {
+            std.sys.IoChild.abort(move leftover)
+            fail error
+        },
+    }
+}
+
+/// Runs the thing an item points at. Detached, so closing the daemon never
+/// kills what it launched.
+pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let shell = shell_of(std.sys.Env.var("SHELL") ?? "")
+    if !it.terminal || (it.kind != .App && it.kind != .Setting) {
+        spawn_detached(plan(it, "", shell).view_of())?
+        return
+    }
+    // Walk the candidates until one spawns. Only the last one's failure is
+    // reported, since an absent emulator is a miss, not an error to show.
+    let cands = terminals(std.sys.Env.var("TERMINAL") ?? "")
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let argv = plan(it, cands[i], shell)
+        if i + 1u64 == cands.len() {
+            spawn_detached(argv.view_of())?
+            return
+        }
+        let attempt = try spawn_detached(argv.view_of())
+        if attempt.is_ok() { return }
+        i += 1u64
+    }
+}
+
+test "argv splits on runs of spaces and tabs" {
+    let a = argv_of("app --flag")
+    assert a.len() == 2u64
+    assert a[0] == "app"
+    assert a[1] == "--flag"
+    let b = argv_of("  app \t --flag  ")
+    assert b.len() == 2u64
+    assert b[0] == "app"
+    assert b[1] == "--flag"
+    assert argv_of("").len() == 0u64
+    assert argv_of("   ").len() == 0u64
+}
+
+test "double quotes keep spaces and are removed" {
+    let a = argv_of("\"/opt/my app/bin\" --x")
+    assert a.len() == 2u64
+    assert a[0] == "/opt/my app/bin"
+    assert a[1] == "--x"
+    // A quote can open mid-token and the token stays one argument.
+    let b = argv_of("pre\" mid\"post")
+    assert b.len() == 1u64
+    assert b[0] == "pre midpost"
+}
+
+test "single quotes keep spaces and are removed" {
+    let a = argv_of("app 'a b' c")
+    assert a.len() == 3u64
+    assert a[0] == "app"
+    assert a[1] == "a b"
+    assert a[2] == "c"
+}
+
+test "a backslash escapes the next character outside single quotes" {
+    let a = argv_of("app a\\ b")
+    assert a.len() == 2u64
+    assert a[1] == "a b"
+    // Inside single quotes it is literal, inside double quotes it escapes.
+    let b = argv_of("app 'a\\ b'")
+    assert b[1] == "a\\ b"
+    let c = argv_of("app \"a\\\"b\"")
+    assert c[1] == "a\"b"
+    // A trailing backslash has nothing to escape and is kept.
+    let d = argv_of("app x\\")
+    assert d[1] == "x\\"
+}
+
+test "an unterminated quote closes at end of string" {
+    let a = argv_of("app \"a b")
+    assert a.len() == 2u64
+    assert a[1] == "a b"
+    let b = argv_of("app 'a b")
+    assert b.len() == 2u64
+    assert b[1] == "a b"
+    // An empty unterminated quote still produced a token.
+    let c = argv_of("app \"")
+    assert c.len() == 2u64
+    assert c[1] == ""
+}
+
+test "quotes can produce an empty argument" {
+    let a = argv_of("app '' x")
+    assert a.len() == 3u64
+    assert a[1] == ""
+    assert a[2] == "x"
+}
+
+test "the search URL percent-encodes everything outside the unreserved set" {
+    assert web_url("hello world") == "https://duckduckgo.com/?q=hello%20world"
+    assert web_url("a&b") == "https://duckduckgo.com/?q=a%26b"
+    assert web_url("a/b") == "https://duckduckgo.com/?q=a%2Fb"
+    assert web_url("a?b") == "https://duckduckgo.com/?q=a%3Fb"
+    assert web_url("a#b") == "https://duckduckgo.com/?q=a%23b"
+    assert web_url("a+b") == "https://duckduckgo.com/?q=a%2Bb"
+}
+
+test "the unreserved set survives encoding" {
+    assert web_url("aZ9-_.~") == "https://duckduckgo.com/?q=aZ9-_.~"
+    assert web_url("") == "https://duckduckgo.com/?q="
+}
+
+test "a multi-byte character encodes byte by byte" {
+    // U+00E9 is C3 A9; U+4E2D is E4 B8 AD.
+    assert web_url("é") == "https://duckduckgo.com/?q=%C3%A9"
+    assert web_url("中") == "https://duckduckgo.com/?q=%E4%B8%AD"
+}
+
+test "an app plans its parsed Exec" {
+    let it = quick.catalog.Item.new(.App, "Firefox", "Browse", "firefox --new-window", "")
+    let p = plan(it, "xterm", "/bin/bash")
+    assert p.len() == 2u64
+    assert p[0] == "firefox"
+    assert p[1] == "--new-window"
+}
+
+test "a terminal app is wrapped in the chosen emulator" {
+    let it = quick.catalog.Item.new(.App, "htop", "", "htop -d 5", "")
+    it.terminal = true
+    let p = plan(it, "gnome-terminal", "/bin/bash")
+    assert p.len() == 5u64
+    assert p[0] == "gnome-terminal"
+    assert p[1] == "-e"
+    assert p[2] == "htop"
+    assert p[3] == "-d"
+    assert p[4] == "5"
+}
+
+test "files and folders go through xdg-open" {
+    let f = quick.catalog.Item.new(.File, "notes.md", "~/notes.md", "/home/u/notes.md", "")
+    let pf = plan(f, "xterm", "/bin/sh")
+    assert pf.len() == 2u64
+    assert pf[0] == "xdg-open"
+    assert pf[1] == "/home/u/notes.md"
+    let d = quick.catalog.Item.new(.Folder, "src", "~/src", "/home/u/my src", "")
+    let pd = plan(d, "xterm", "/bin/sh")
+    // The path is an argv element, so a space in it needs no quoting.
+    assert pd[1] == "/home/u/my src"
+}
+
+test "a command runs under the shell, unsplit" {
+    let it = quick.catalog.Item.new(.Command, "Run: git status", "", "git status | head -5", "")
+    let p = plan(it, "xterm", "/bin/zsh")
+    assert p.len() == 3u64
+    assert p[0] == "/bin/zsh"
+    assert p[1] == "-c"
+    assert p[2] == "git status | head -5"
+}
+
+test "a web search opens the encoded URL" {
+    let it = quick.catalog.Item.new(.Web, "Search the web", "", "blood lang", "")
+    let p = plan(it, "xterm", "/bin/sh")
+    assert p.len() == 2u64
+    assert p[0] == "xdg-open"
+    assert p[1] == "https://duckduckgo.com/?q=blood%20lang"
+}
+
+test "a calculator result spawns nothing" {
+    let it = quick.catalog.Item.new(.Calc, "4", "2 + 2", "4", "")
+    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+}
+
+test "an item with an empty action plans nothing to spawn" {
+    let it = quick.catalog.Item.new(.App, "Broken", "", "", "")
+    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+    // Even when it asks for a terminal, there is no bare emulator to open.
+    it.terminal = true
+    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+}
+
+test "the terminal list prefers TERMINAL and always ends at xterm" {
+    let set = terminals("alacritty")
+    assert set.len() == 5u64
+    assert set[0] == "alacritty"
+    assert set[1] == "x-terminal-emulator"
+    let unset = terminals("")
+    assert unset.len() == 4u64
+    assert unset[0] == "x-terminal-emulator"
+    assert unset[3] == "xterm"
+}
+
+test "the shell falls back to /bin/sh" {
+    assert shell_of("") == "/bin/sh"
+    assert shell_of("/usr/bin/fish") == "/usr/bin/fish"
+}

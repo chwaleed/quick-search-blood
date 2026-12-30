@@ -39,13 +39,28 @@ rpath so the binary finds `libwgpu_native.so` at runtime. Without `BLOOD_CC`,
 ```sh
 blood test                 # inner loop; tests reached code
 blood check && blood lint  # finish gate
-BLOOD_CC="$HOME/.local/bin/wgpu-clang" blood build quick.main -o quick
-blood test --engine vm     # tests without any native linking
+BLOOD_CC=/usr/bin/clang-19 blood build quick.main -o quick
+blood test --engine vm     # pure tests only, see below
 ```
 
-Pure modules (`calc`, `rank`, the daemon state machine) and service-injected
-modules (`apps`, `files` via `std.sys.MemFs`) test without `BLOOD_CC` at all.
-Only the panel and the daemon need the GPU toolchain.
+**`--engine vm` is not a repo-wide gate.** Any test that reaches the
+`std.sys.Fs` service row is tier `.HostEffectful`, so it is *refused* on the VM
+lane — `provide { std.sys.MemFs }` does not buy VM eligibility, because the tier
+comes from the service, not the layer satisfying it. Verified directly:
+
+```
+provide { std.sys.MemFs } { assert std.sys.Fs.exists("/") ?? false }
+  --engine vm  -> refused: host effects require native execution
+  default      -> passed
+```
+
+So: `--engine vm` for pure modules (`calc`, `rank`, `catalog`, `panel`,
+`install`), and plain `blood test` for anything Fs-backed (`files`,
+`apps.scan`). Neither needs `BLOOD_CC` — only the panel and daemon do, because
+only they link `ui`.
+
+`std.sys.write_text` does not create parent directories on `MemFs`; fixtures
+must call `std.sys.Fs.make_dir_all` first.
 
 ## Blood gotchas this project hit
 

@@ -1,0 +1,367 @@
+/// Scoring and incremental narrowing: the per-keystroke hot path.
+///
+/// Matching is **tiered**, not additive. A tier is worth more than anything
+/// that can vary inside it, so a name match can never be overtaken by a
+/// keyword match, and later a frecency bonus will never be able to put Files
+/// above Firefox when the user typed "firefox". That failure mode is the whole
+/// reason this is not one summed score.
+///
+/// Nothing here allocates. The scorer reads `str.byte` directly rather than
+/// going through the `fuzzy` package, whose entry points take `[u8]` and would
+/// need a `Vec<u8>` per item per keystroke — at the 150k-path budget in §8 of
+/// the design that allocation dominates the measurement.
+namespace quick.rank
+
+@derive(Copy, Eq, Show)
+pub struct Scored {
+    pub index: u64
+    pub score: i64
+}
+
+/// Tier floors. The gap between tiers exceeds every within-tier term, so tier
+/// order is never violated by a tie-breaker.
+pub const T_EXACT: i64 = 7000i64
+pub const T_PREFIX: i64 = 6000i64
+pub const T_WORD: i64 = 5000i64
+pub const T_INITIALS: i64 = 4000i64
+pub const T_SUBSTR: i64 = 3000i64
+pub const T_SUBSEQ: i64 = 2000i64
+/// Any match that only hit the secondary text. Always below every name tier.
+pub const T_EXTRA: i64 = 1000i64
+
+/// True when `needle` is a subsequence of `hay`, both already lowercased.
+pub fn is_subseq(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let n: u64 = 0u64
+    let h: u64 = 0u64
+    while h < hay.len() && n < needle.len() {
+        if hay.byte(h) == needle.byte(n) { n += 1u64 }
+        h += 1u64
+    }
+    n == needle.len()
+}
+
+/// Byte offset of `needle` in `hay`, or `std.u64.MAX`.
+priv fn index_of(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    if needle.len() > hay.len() { return std.u64.MAX }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        while j < needle.len() && hay.byte(i + j) == needle.byte(j) { j += 1u64 }
+        if j == needle.len() { return i }
+        i += 1u64
+    }
+    std.u64.MAX
+}
+
+priv fn is_break(c: u8) -> bool { c == 32u8 || c == 45u8 || c == 95u8 || c == 46u8 }
+
+/// True when `needle` starts some word of `hay`, so "stud" hits
+/// "visual studio code" but "tudio" does not.
+pub fn word_prefix(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let i: u64 = 0u64
+    let at_break = true
+    while i < hay.len() {
+        let c = hay.byte(i)
+        if at_break && c == needle.byte(0u64) {
+            let j: u64 = 0u64
+            while j < needle.len() && i + j < hay.len() && hay.byte(i + j) == needle.byte(j) { j += 1u64 }
+            if j == needle.len() { return true }
+        }
+        at_break = is_break(c)
+        i += 1u64
+    }
+    false
+}
+
+/// How tightly `needle` fits into `hay` as a subsequence, 0..99. A tight match
+/// near the start beats a sprawling one, which is what keeps "code" on "Code"
+/// rather than on "Chromium Developer Edition".
+priv fn tightness(hay: str, needle: str) -> i64 {
+    if needle.is_empty() || hay.is_empty() { return 0i64 }
+    let first = std.u64.MAX
+    let n: u64 = 0u64
+    let h: u64 = 0u64
+    while h < hay.len() && n < needle.len() {
+        if hay.byte(h) == needle.byte(n) {
+            if first == std.u64.MAX { first = h }
+            n += 1u64
+        }
+        h += 1u64
+    }
+    if n < needle.len() { return 0i64 }
+    // `h` is one past the final matched byte.
+    let span = h - first
+    let slack = span - needle.len()
+    let penalty = if slack > 40u64 { 40i64 } else { slack.to_i64() }
+    let lead = if first > 20u64 { 20i64 } else { first.to_i64() }
+    let score = 99i64 - penalty - lead
+    if score < 0i64 { 0i64 } else { score }
+}
+
+/// Scores one item against an already-lowercased, already-trimmed query.
+/// `.None` when the query does not match at all.
+///
+/// `qmask` is the query's character-presence mask; the mask test rejects most
+/// of the index with a single AND before any byte comparison happens.
+pub fn score(query: str, qmask: u64, it: quick.catalog.Item) -> Option<i64> {
+    if query.is_empty() { return .None }
+    if !quick.catalog.mask_admits(it.mask, qmask) { return .None }
+
+    let weight = quick.catalog.Kind.weight(it.kind)
+    let name = it.name
+
+    if name == query { return .Some(T_EXACT + weight) }
+    if name.starts_with(query) { return .Some(T_PREFIX + weight) }
+    if word_prefix(name, query) { return .Some(T_WORD + weight) }
+    // Only a multi-character query may match an initialism; otherwise every
+    // single letter would acronym-match half the index.
+    if query.len() > 1u64 && it.initials.starts_with(query) {
+        return .Some(T_INITIALS + weight)
+    }
+    if index_of(name, query) != std.u64.MAX { return .Some(T_SUBSTR + weight) }
+    if is_subseq(name, query) {
+        return .Some(T_SUBSEQ + weight + tightness(name, query))
+    }
+    // Secondary text, bottom tier. A keyword hit is a real hit, but it must
+    // never displace something whose name matched.
+    if !it.extra.is_empty() {
+        if index_of(it.extra, query) != std.u64.MAX { return .Some(T_EXTRA + weight + 50i64) }
+        if is_subseq(it.extra, query) { return .Some(T_EXTRA + weight) }
+    }
+    .None
+}
+
+/// Orders two results. Total and deterministic: equal scores fall back to the
+/// shorter title and then to the title itself, so nothing can swap places
+/// between keystrokes. Expert users type and press Enter without reading, so a
+/// list that reorders under a stable query launches the wrong thing.
+priv fn ahead(a_score: i64, a: quick.catalog.Item, b_score: i64, b: quick.catalog.Item) -> bool {
+    if a_score != b_score { return a_score > b_score }
+    if a.title.len() != b.title.len() { return a.title.len() < b.title.len() }
+    a.title < b.title
+}
+
+/// Inserts into an already-sorted list, keeping at most `limit` entries.
+priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Scored, limit: u64) {
+    if limit == 0u64 { return }
+    let pos = out.len()
+    let i: u64 = 0u64
+    while i < out.len() {
+        if ahead(hit.score, items[hit.index], out[i].score, items[out[i].index]) {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if pos >= limit { return }
+    out.push(hit)
+    // Shift the tail right by one to open `pos`.
+    let j = out.len() - 1u64
+    while j > pos {
+        let tmp = out[j - 1u64]
+        out[j] = out[j - 1u64]
+        out[j - 1u64] = tmp
+        let _ = tmp
+        j -= 1u64
+    }
+    out[pos] = hit
+    while out.len() > limit { let _ = out.pop() ?? Scored { index: 0u64, score: 0i64 } }
+}
+
+/// Ranks every item. An empty query yields nothing: the caller decides what an
+/// empty panel shows, and it is never "all 2000 apps".
+pub fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<Scored> = []
+    if q.is_empty() { return out }
+    let qmask = quick.catalog.mask_of(q)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if score(q, qmask, items[i]) is .Some(s) {
+            insert_ranked(mut out, items, Scored { index: i, score: s }, limit)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Rescans only `prev`, the indices that matched the previous query.
+///
+/// Sound whenever the new query extends the old one: every tier here requires
+/// the query to be a subsequence of some field, and if `q` is not a
+/// subsequence of a string then neither is `q + c`. Callers must fall back to
+/// `rank` for backspace, paste, or any edit that is not an append.
+pub fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<Scored> = []
+    if q.is_empty() { return out }
+    let qmask = quick.catalog.mask_of(q)
+    let i: u64 = 0u64
+    while i < prev.len() {
+        let ix = prev[i]
+        if ix < items.len() {
+            if score(q, qmask, items[ix]) is .Some(s) {
+                insert_ranked(mut out, items, Scored { index: ix, score: s }, limit)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether `next` merely appends to `prev`, so `narrow` may be used.
+pub fn is_append(prev: str, next: str) -> bool {
+    next.len() > prev.len() && next.starts_with(prev)
+}
+
+priv fn fixture() -> Vec<quick.catalog.Item> {
+    [
+        quick.catalog.Item.new(.App, "Firefox", "Web Browser", "firefox", "Internet WWW"),
+        quick.catalog.Item.new(.App, "Visual Studio Code", "Code Editor", "code", ""),
+        quick.catalog.Item.new(.App, "Files", "File Manager", "nautilus", ""),
+        quick.catalog.Item.new(.App, "GNOME Terminal", "Terminal", "gnome-terminal", ""),
+        quick.catalog.Item.new(.File, "report.pdf", "/home/x/report.pdf", "/home/x/report.pdf", ""),
+        quick.catalog.Item.new(.Command, "ffmpeg", "/usr/bin/ffmpeg", "ffmpeg", ""),
+    ]
+}
+
+priv fn titles(r: Vec<Scored>, items: [quick.catalog.Item]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < r.len() {
+        out.push(items[r[i].index].title.clone())
+        i += 1u64
+    }
+    out
+}
+
+test "the tiers rank exact above prefix above word above initials above substring" {
+    let one = quick.catalog.Item.new(.App, "code", "", "code", "")
+    let two = quick.catalog.Item.new(.App, "code editor", "", "x", "")
+    let three = quick.catalog.Item.new(.App, "visual code", "", "x", "")
+    let four = quick.catalog.Item.new(.App, "vs code", "", "x", "")
+    let five = quick.catalog.Item.new(.App, "xcoder", "", "x", "")
+    let m = quick.catalog.mask_of("code")
+    let a = score("code", m, one) ?? 0i64
+    let b = score("code", m, two) ?? 0i64
+    let c = score("code", m, three) ?? 0i64
+    let d = score("code", m, five) ?? 0i64
+    let _ = four
+    assert a >= T_EXACT
+    assert b >= T_PREFIX && b < T_EXACT
+    assert c >= T_WORD && c < T_PREFIX
+    assert d >= T_SUBSTR && d < T_INITIALS
+}
+
+test "an initialism finds the app a plain fuzzy score would miss" {
+    let items = fixture()
+    let got = titles(rank("vsc", items.view_of(), 5u64), items.view_of())
+    assert got.len() > 0u64
+    assert got[0] == "Visual Studio Code"
+}
+
+test "a name match always outranks a keyword match" {
+    let items = fixture()
+    // "Internet" is only a Firefox keyword; nothing is named that.
+    let got = titles(rank("internet", items.view_of(), 5u64), items.view_of())
+    assert got.len() == 1u64 && got[0] == "Firefox"
+    // "fi" prefixes Files and Firefox by name; neither may lose to a keyword.
+    let fi = rank("fi", items.view_of(), 5u64)
+    assert fi.len() >= 2u64
+    assert fi[0].score >= T_PREFIX && fi[1].score >= T_PREFIX
+}
+
+test "typing a full app name puts it first" {
+    let items = fixture()
+    let got = titles(rank("firefox", items.view_of(), 5u64), items.view_of())
+    assert got[0] == "Firefox"
+}
+
+test "the mask rejects a non-matching item before any byte comparison" {
+    let it = quick.catalog.Item.new(.App, "Firefox", "", "x", "")
+    assert score("zzz", quick.catalog.mask_of("zzz"), it) is .None
+    assert !quick.catalog.mask_admits(it.mask, quick.catalog.mask_of("zzz"))
+}
+
+test "an empty query ranks nothing" {
+    let items = fixture()
+    assert rank("", items.view_of(), 5u64).len() == 0u64
+    assert rank("   ", items.view_of(), 5u64).len() == 0u64
+}
+
+test "the limit is honored and keeps the best entries" {
+    let items = fixture()
+    let all = rank("f", items.view_of(), 99u64)
+    let two = rank("f", items.view_of(), 2u64)
+    assert all.len() > 2u64
+    assert two.len() == 2u64
+    assert two[0].index == all[0].index
+    assert two[1].index == all[1].index
+}
+
+test "ordering is total, so equal scores never swap between runs" {
+    let items = fixture()
+    let a = rank("e", items.view_of(), 10u64)
+    let b = rank("e", items.view_of(), 10u64)
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i].index == b[i].index && a[i].score == b[i].score
+        i += 1u64
+    }
+    // Scores are non-increasing down the list.
+    let j: u64 = 1u64
+    while j < a.len() {
+        assert a[j - 1u64].score >= a[j].score
+        j += 1u64
+    }
+}
+
+test "narrowing an appended query matches a full rescan" {
+    let items = fixture()
+    let queries: Vec<str> = ["f", "fi", "fil", "file"]
+    let k: u64 = 1u64
+    while k < queries.len() {
+        let prev_hits = rank(queries[k - 1u64], items.view_of(), 99u64)
+        let prev_ix: Vec<u64> = []
+        let n: u64 = 0u64
+        while n < prev_hits.len() {
+            prev_ix.push(prev_hits[n].index)
+            n += 1u64
+        }
+        let narrowed = narrow(queries[k], items.view_of(), prev_ix.view_of(), 99u64)
+        let full = rank(queries[k], items.view_of(), 99u64)
+        assert narrowed.len() == full.len()
+        let m: u64 = 0u64
+        while m < full.len() {
+            assert narrowed[m].index == full[m].index
+            assert narrowed[m].score == full[m].score
+            m += 1u64
+        }
+        k += 1u64
+    }
+}
+
+test "narrowing is only claimed for appends" {
+    assert is_append("fi", "fil")
+    assert !is_append("fil", "fi")
+    assert !is_append("fi", "fi")
+    assert !is_append("fi", "xy")
+}
+
+test "word prefix matches word starts only" {
+    assert word_prefix("visual studio code", "stud")
+    assert word_prefix("gnome-control-center", "control")
+    assert !word_prefix("visual studio code", "tudio")
+    assert word_prefix("firefox", "fire")
+}
+
+test "a tighter match scores above a sprawling one" {
+    let tight = tightness("code", "code")
+    let loose = tightness("chromium developer edition", "code")
+    assert tight > loose
+}
