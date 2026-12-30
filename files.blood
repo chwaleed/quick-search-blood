@@ -39,7 +39,7 @@ pub fn should_skip(name: str, is_dir: bool) -> bool {
 /// count. A single directory with a million entries is still listed in full
 /// before the cap trips, and the walk has no time budget and no depth limit.
 /// Add a depth cap or a deadline only if a real `$HOME` ever hangs the daemon.
-pub fn scan(root: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn scan(root: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<quick.catalog.Item> = []
     let none: Vec<str> = []
     walk(mut out, root, max_items, 0i64, none.view_of())

@@ -174,7 +174,7 @@ Complete and final for v1.
 | `Ctrl+C` | Copy — calculator result, or the file's full path |
 | `Tab` | Complete the query to the selected result's title |
 | `Escape` | Clear the query if non-empty; otherwise hide |
-| Focus lost | Hide |
+| Click outside / focus lost | Hide, discarding the query |
 | Click a row | Activate it |
 
 Selection resets to the top hit on every query change.

@@ -236,13 +236,18 @@ pub fn top(query: str, items: [quick.catalog.Item], candidates: [u64], limit: u6
 
 /// Full scan then rank. An empty query yields nothing: the caller decides what
 /// an empty panel shows, and it is never "all 2000 apps".
-pub fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
+///
+/// Private: the daemon drives `matching_all` and `top` separately so it can
+/// keep the untruncated candidate set for the next keystroke. This pairing is
+/// kept because the tests read far better through it.
+priv fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
     let all = matching_all(query, items)
     top(query, items, all.view_of(), limit)
 }
 
-/// Rank restricted to the previous match set.
-pub fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
+/// Rank restricted to the previous match set. Private for the same reason as
+/// `rank`.
+priv fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
     let kept = matching_within(query, items, prev)
     top(query, items, kept.view_of(), limit)
 }

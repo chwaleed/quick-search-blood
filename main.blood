@@ -14,6 +14,8 @@ pub extern service X11 {
     fn present(wid: u64, x: i32, y: i32) -> u64 = "quick_x11_present"
     /// Writes `(width, height)` in pixels. Returns 1 on success.
     fn screen_size(mut out: [i32]) -> u64 = "quick_x11_screen_size"
+    /// 1 when `wid` is the window the WM currently considers active.
+    fn is_active(wid: u64) -> u64 = "quick_x11_is_active"
 }
 
 /// Results kept per query. Beyond this the list is noise; the panel shows nine.
@@ -29,6 +31,8 @@ enum Msg {
     Prev
     Activate
     Dismiss
+    /// The window gained or lost keyboard focus.
+    Focus { on: bool }
 }
 
 struct State {
@@ -52,6 +56,17 @@ struct State {
     last_query: str = ""
     /// Item indices that matched `last_query`, in rank order.
     last_hits: Vec<u64> = []
+    /// Whether the panel has actually held focus since it was shown. Showing
+    /// is not instantaneous, so without this the unfocused state that exists
+    /// between mapping the window and the compositor handing it focus would
+    /// immediately dismiss it again.
+    had_focus: bool = false
+    /// A focus-out arrived and the daemon loop should decide what to do with
+    /// it. Not acted on directly: forcing focus in `place` produces an
+    /// out/in flap, so the event alone cannot distinguish "the user clicked
+    /// away" from "we just stole focus from ourselves". The loop re-asks X11
+    /// what is actually active before hiding anything.
+    focus_lost: bool = false
 }
 
 /// How many paths the file index holds. A real home directory overruns any
@@ -136,6 +151,8 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
             visible: s.visible
         }
     })
+    // Clicking anywhere outside dismisses the panel, the way Spotlight does.
+    sh.on_change({ info => Msg.Focus { on: info.focused } })
     if s.sig_fd >= 0i32 { sh.fd(s.sig_fd, .Woke) }
 }
 
@@ -179,6 +196,16 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Activate => {
             if s.rows.len() > 0u64 { s.launch = true }
+        }
+        // Losing focus means the user went somewhere else, so get out of the
+        // way. Only once the panel has actually held focus, or the gap between
+        // mapping the window and being given focus would dismiss it instantly.
+        .Focus { on } => {
+            if on {
+                s.had_focus = true
+            } else if s.visible && s.had_focus {
+                s.focus_lost = true
+            }
         }
         // Escape clears a non-empty query first and only then hides, which is
         // what Spotlight does.
@@ -265,6 +292,7 @@ fn run_daemon() -> u8
     // applied by the shell diff inside `next`, so the first present can race it.
     // ponytail: two frames beats tracking map events; revisit only if it flickers.
     let present_ticks: u8 = 0u8
+    let trace = !(std.sys.Env.var("QUICK_TRACE") ?? "").is_empty()
 
     while r.next(mut state, shell, draw, update) {
         // The window exists after the first shell pass. Strip decorations once,
@@ -279,6 +307,18 @@ fn run_daemon() -> u8
             }
         } else {
             present_ticks = 0u8
+        }
+
+        // A focus-out is only a dismissal if the panel really is no longer the
+        // active window by the time we look.
+        if state.focus_lost {
+            state.focus_lost = false
+            let act = quick.X11.is_active(wid)
+            if trace { std.sys.Stdio.eprintln("focus-out: visible=${state.visible} had=${state.had_focus} active=${act}") }
+            if state.visible && state.had_focus && act != 1u64 {
+                state.visible = false
+                state.had_focus = false
+            }
         }
 
         if state.launch {
@@ -296,7 +336,10 @@ fn run_daemon() -> u8
         loop {
             let got = std.sys.Signals.try_recv(watcher) ?? std.Option<std.sys.Signal>.None
             if got is .None { break }
+            if trace { std.sys.Stdio.eprintln("sig: visible ${state.visible} -> ${!state.visible} active=${quick.X11.is_active(wid)}") }
             state.visible = !state.visible
+            state.had_focus = false
+            state.focus_lost = false
             if state.visible {
                 state.query = ""
                 refresh(mut state)
@@ -411,6 +454,45 @@ test "typing after the query is cleared still searches everything" {
     refresh(mut s)
     assert s.rows.len() == found_first
     assert s.rows[0].title == "Terminal"
+}
+
+test "clicking away raises a dismissal request once focus was held" {
+    let s = State { visible: true }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Focus { on: true }, mut cmds)
+    assert s.had_focus
+    update(mut s, .Focus { on: false }, mut cmds)
+    assert s.focus_lost
+}
+
+test "no dismissal is requested before the panel has ever held focus" {
+    // Showing is not instantaneous: the window is mapped a frame before the
+    // compositor hands it focus. Treating that gap as a click-away would
+    // close the panel the moment it opened.
+    let s = State { visible: true }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Focus { on: false }, mut cmds)
+    assert !s.focus_lost
+    assert s.visible
+}
+
+test "a focus-out only requests a dismissal, it does not perform one" {
+    // place() forces focus, which flaps; the event alone cannot tell that
+    // apart from a real click-away, so `update` never hides on its own. The
+    // daemon loop re-asks X11 what is active before acting.
+    let s = State { visible: true }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Focus { on: true }, mut cmds)
+    update(mut s, .Focus { on: false }, mut cmds)
+    assert s.focus_lost
+    assert s.visible
+}
+
+test "a hidden panel losing focus stays hidden and asks for nothing" {
+    let s = State { visible: false, had_focus: true }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Focus { on: false }, mut cmds)
+    assert !s.visible && !s.focus_lost
 }
 
 test "activating does nothing when there is no selection" {

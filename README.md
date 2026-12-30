@@ -50,6 +50,7 @@ BLOOD_CC=/usr/bin/clang-19 blood build quick.main -o quick
 | <kbd>↓</kbd> / <kbd>↑</kbd> | Move the selection |
 | <kbd>Enter</kbd> | Open the selected result |
 | <kbd>Esc</kbd> | Clear the query, or hide when already empty |
+| Click outside | Hide, the way Spotlight does |
 
 ## Layout
 

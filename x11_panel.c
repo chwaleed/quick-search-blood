@@ -175,6 +175,44 @@ uint64_t quick_x11_present(uint64_t wid, int32_t x, int32_t y) {
     return 1;
 }
 
+// Whether `wid` is the window the WM currently considers active.
+//
+// Focus-out events can be stale by the time they are acted on: forcing focus
+// in `quick_x11_present` produces a brief out/in flap, and a dismissal driven
+// by the event alone would close the panel the instant it opened. Asking the
+// server what is active *now* removes the race entirely, with no timers and no
+// frame counting.
+uint64_t quick_x11_is_active(uint64_t wid) {
+    xcb_connection_t *c = q_conn();
+    if (!c || wid == 0) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    // `_NET_ACTIVE_WINDOW` is maintained by the window manager and lags: when
+    // a focus-out is delivered, mutter has not necessarily rewritten it yet,
+    // so reading it here reports the panel as still active and the dismissal
+    // is dropped. `GetInputFocus` is the server's own state, updated before
+    // the event is sent, so it is authoritative at exactly this moment.
+    xcb_get_input_focus_reply_t *f =
+        xcb_get_input_focus_reply(c, xcb_get_input_focus(c), NULL);
+    if (!f) return 0;
+    xcb_window_t focus = f->focus;
+    free(f);
+
+    if (focus == XCB_NONE || focus == XCB_INPUT_FOCUS_POINTER_ROOT) return 0;
+    // A reparenting WM focuses the frame, not the client, so walk up to the
+    // root looking for our window.
+    xcb_window_t cur = focus;
+    for (int depth = 0; depth < 16 && cur != XCB_NONE && cur != scr->root; depth++) {
+        if (cur == (xcb_window_t)wid) return 1;
+        xcb_query_tree_reply_t *t =
+            xcb_query_tree_reply(c, xcb_query_tree(c, cur), NULL);
+        if (!t) return 0;
+        cur = t->parent;
+        free(t);
+    }
+    return 0;
+}
+
 // Usable screen size in pixels, for centering. Returns 1 on success.
 uint64_t quick_x11_screen_size(int32_t *out, uint64_t out_len) {
     if (!out || out_len < 2) return 0;
