@@ -32,10 +32,18 @@ A single binary, `quick`, with subcommands.
 
 **Why signals rather than a socket.** `std.sys.signals` provides a watcher that
 coalesces repeated `SIGUSR1` into a single read and exposes a pollable fd.
-`ui`'s window loop already waits on foreign fds via `FdWake`. So the toggle path
-costs one `kill(2)` and no protocol, no port, no authentication surface, and no
-parsing of untrusted bytes. `quick toggle` is the only thing on the hot path and
-it does one syscall before exiting.
+`ui.app.Shell.fd(fd, msg)` binds that fd to a message declaratively, so the
+runner wakes the loop and delivers it with no manual `watch_fd`/`rearm`. The
+toggle path costs one `kill(2)` and no protocol, no port, no authentication
+surface, and no parsing of untrusted bytes. `quick toggle` is the only thing on
+the hot path and it does one syscall before exiting.
+
+Visibility and placement are likewise declarative: `WindowKind.FloatingPanel`
+exposes `visible`, `size` and `origin` as reactive fields that the runner diffs
+each turn, so showing the panel is `state.visible = true` and nothing else. The
+daemon owns the `SignalWatcher` (a `linear` value) in its own loop around
+`Runner.next`, draining it between turns and toggling once per signal received,
+so two fast presses open and then close rather than collapsing into one.
 
 **State files** under `$XDG_RUNTIME_DIR/quick/` (falling back to
 `$XDG_CACHE_HOME/quick/`):
@@ -72,13 +80,29 @@ switcher uses Super+Space, and ibus agrees.
 Autostart goes to `~/.config/autostart/quick.desktop` with
 `Exec=<prefix>/quick daemon`.
 
-**Known risk, validated first.** Under X11 a borderless panel is not guaranteed
-keyboard focus by mutter. `SurfaceMode.FloatingPanel` takes
-`focus: ui.PanelFocus.Activating`, which sets `WINDOW_ACTIVATING`. Milestone 1
-is a spike that confirms a panel opened this way receives key events under
-GNOME 46 on X11. If it does not, the fallback is an explicit
-`_NET_ACTIVE_WINDOW` request on show, which is a contained change inside
-`daemon.blood`.
+**Known risk — resolved by Milestone 1, and it did bite.** `pkg/ui`'s X11
+backend computes `override_redirect = no_key || is_overlay` and only sets
+`_NET_WM_WINDOW_TYPE` when one of those holds. A `FloatingPanel` with
+`focus: .Activating` is therefore left as a plain managed window: it takes
+keyboard focus, but mutter decorates it with a title bar. The library's X11 path
+offers undecorated *or* focusable, not both.
+
+The fix is `x11_panel.c`, a small xcb shim in this package:
+
+- `quick_x11_style` finds our own top-level by `_NET_WM_PID` and strips
+  decorations via `_MOTIF_WM_HINTS`, plus `_NET_WM_STATE_ABOVE`,
+  `SKIP_TASKBAR` and `SKIP_PAGER`. It must run **before the window is first
+  mapped** — setting these on a mapped window makes mutter withdraw and remap
+  it, which desyncs `ui`'s declarative `visible` state.
+- `quick_x11_present` moves and raises the panel and sends a source-2
+  (`pager`) `_NET_ACTIVE_WINDOW` message. Source 2 is the indication mutter
+  honors without a user-input timestamp; a plain map after the decorations are
+  gone is refused by focus-stealing prevention.
+
+Measured result: panel at (600, 237) on a 1920×1080 screen — the computed
+center — 720×72, undecorated, `_NET_ACTIVE_WINDOW` equal to its own id, and
+Escape delivered to the app, hiding it and returning focus to the previous
+window.
 
 ## 4. The panel
 

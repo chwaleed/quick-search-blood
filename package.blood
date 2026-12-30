@@ -2,4 +2,19 @@ Package {
     name: "quick"
     version: "0.1.0"
     entry: "quick.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
+    // `pkg/ui`'s X11 backend leaves an activating FloatingPanel as a plain
+    // managed window, so mutter decorates it. `x11_panel.c` strips the
+    // decorations and demands activation. See its header comment.
+    ffi: .Some { value: Ffi {
+        symbols: ["quick_x11_*"]
+        linux: Link {
+            c_sources: ["x11_panel.c"]
+            c_flags: ["-std=c23"]
+            libs: ["xcb"]
+        }
+    }}
 }

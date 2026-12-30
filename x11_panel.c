@@ -1,0 +1,188 @@
+// Launcher window properties that pkg/ui's X11 backend does not set for an
+// activating FloatingPanel.
+//
+// `x11_linux.c` computes `override_redirect = no_key || is_overlay` and only
+// sets `_NET_WM_WINDOW_TYPE` when one of those holds, so a focusable panel is
+// left as a plain managed window and mutter decorates it. These helpers find
+// our own top-level by `_NET_WM_PID`, strip decorations through
+// `_MOTIF_WM_HINTS` *before the window is first mapped* (setting them after a
+// map makes mutter withdraw and remap, which desyncs `ui`'s visibility state),
+// and on each show move the panel and demand activation with a source-2
+// `_NET_ACTIVE_WINDOW` message, which is the indication pagers use and which
+// mutter honors despite focus-stealing prevention.
+//
+// This opens its own xcb connection rather than borrowing `ui`'s, because the
+// native window id is not exported. Properties are global to the X server, so
+// a second connection is sufficient and avoids coupling to private layout.
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+
+typedef struct {
+    uint32_t flags;
+    uint32_t functions;
+    uint32_t decorations;
+    int32_t input_mode;
+    uint32_t status;
+} MotifHints;
+
+#define MOTIF_HINTS_DECORATIONS 2u
+
+static xcb_connection_t *q_conn(void) {
+    static xcb_connection_t *cached = NULL;
+    if (cached && !xcb_connection_has_error(cached)) return cached;
+    cached = xcb_connect(NULL, NULL);
+    if (xcb_connection_has_error(cached)) {
+        xcb_disconnect(cached);
+        cached = NULL;
+    }
+    return cached;
+}
+
+static xcb_screen_t *q_screen(xcb_connection_t *c) {
+    const xcb_setup_t *setup = xcb_get_setup(c);
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
+    return it.rem ? it.data : NULL;
+}
+
+static xcb_atom_t q_atom(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_cookie_t ck = xcb_intern_atom(c, 0, (uint16_t)strlen(name), name);
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, ck, NULL);
+    xcb_atom_t a = r ? r->atom : XCB_ATOM_NONE;
+    free(r);
+    return a;
+}
+
+// True when `w` carries `_NET_WM_PID` equal to this process.
+static int q_is_ours(xcb_connection_t *c, xcb_window_t w, xcb_atom_t pid_atom, uint32_t me) {
+    xcb_get_property_cookie_t ck =
+        xcb_get_property(c, 0, w, pid_atom, XCB_ATOM_CARDINAL, 0, 1);
+    xcb_get_property_reply_t *r = xcb_get_property_reply(c, ck, NULL);
+    if (!r) return 0;
+    int ok = 0;
+    if (xcb_get_property_value_length(r) >= 4) {
+        uint32_t pid = *(uint32_t *)xcb_get_property_value(r);
+        ok = (pid == me);
+    }
+    free(r);
+    return ok;
+}
+
+// Depth-limited search of the root's children for a window owned by this
+// process. The panel is still unmapped and unreparented when this runs, so one
+// level below the root is enough; the second level covers a WM that has already
+// reparented it.
+static xcb_window_t q_find_own_window(xcb_connection_t *c, xcb_screen_t *scr) {
+    xcb_atom_t pid_atom = q_atom(c, "_NET_WM_PID");
+    if (pid_atom == XCB_ATOM_NONE) return XCB_NONE;
+    uint32_t me = (uint32_t)getpid();
+
+    xcb_query_tree_reply_t *top =
+        xcb_query_tree_reply(c, xcb_query_tree(c, scr->root), NULL);
+    if (!top) return XCB_NONE;
+
+    xcb_window_t found = XCB_NONE;
+    xcb_window_t *kids = xcb_query_tree_children(top);
+    int n = xcb_query_tree_children_length(top);
+    for (int i = 0; i < n && found == XCB_NONE; i++) {
+        if (q_is_ours(c, kids[i], pid_atom, me)) {
+            found = kids[i];
+            break;
+        }
+        xcb_query_tree_reply_t *sub =
+            xcb_query_tree_reply(c, xcb_query_tree(c, kids[i]), NULL);
+        if (!sub) continue;
+        xcb_window_t *gk = xcb_query_tree_children(sub);
+        int m = xcb_query_tree_children_length(sub);
+        for (int j = 0; j < m; j++) {
+            if (q_is_ours(c, gk[j], pid_atom, me)) {
+                found = gk[j];
+                break;
+            }
+        }
+        free(sub);
+    }
+    free(top);
+    return found;
+}
+
+// Strips decorations and marks the window as a floating utility surface.
+// Returns the window id, or 0 when the window could not be found.
+uint64_t quick_x11_style(void) {
+    xcb_connection_t *c = q_conn();
+    if (!c) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    xcb_window_t w = q_find_own_window(c, scr);
+    if (w == XCB_NONE) return 0;
+
+    MotifHints hints = { MOTIF_HINTS_DECORATIONS, 0, 0, 0, 0 };
+    xcb_atom_t motif = q_atom(c, "_MOTIF_WM_HINTS");
+    if (motif != XCB_ATOM_NONE) {
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, motif, motif, 32, 5, &hints);
+    }
+
+    // Keep it off the taskbar and the window switcher, and above normal windows.
+    xcb_atom_t state = q_atom(c, "_NET_WM_STATE");
+    xcb_atom_t above = q_atom(c, "_NET_WM_STATE_ABOVE");
+    xcb_atom_t no_task = q_atom(c, "_NET_WM_STATE_SKIP_TASKBAR");
+    xcb_atom_t no_pager = q_atom(c, "_NET_WM_STATE_SKIP_PAGER");
+    if (state != XCB_ATOM_NONE) {
+        xcb_atom_t vals[3] = { above, no_task, no_pager };
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, state, XCB_ATOM_ATOM, 32, 3, vals);
+    }
+    xcb_flush(c);
+    return (uint64_t)w;
+}
+
+// Moves the panel to `(x, y)`, raises it, and demands keyboard focus.
+// Returns 1 on success.
+uint64_t quick_x11_present(uint64_t wid, int32_t x, int32_t y) {
+    xcb_connection_t *c = q_conn();
+    if (!c || wid == 0) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    xcb_window_t w = (xcb_window_t)wid;
+
+    uint32_t geom[3] = { (uint32_t)x, (uint32_t)y, XCB_STACK_MODE_ABOVE };
+    xcb_configure_window(
+        c, w,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_STACK_MODE,
+        geom);
+
+    // Source indication 2 ("pager") is the one mutter accepts without a user
+    // input timestamp; source 1 would be refused by focus-stealing prevention.
+    xcb_atom_t active = q_atom(c, "_NET_ACTIVE_WINDOW");
+    if (active != XCB_ATOM_NONE) {
+        xcb_client_message_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.response_type = XCB_CLIENT_MESSAGE;
+        ev.format = 32;
+        ev.window = w;
+        ev.type = active;
+        ev.data.data32[0] = 2;
+        ev.data.data32[1] = XCB_CURRENT_TIME;
+        ev.data.data32[2] = 0;
+        xcb_send_event(c, 0, scr->root,
+                       XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                       (const char *)&ev);
+    }
+    xcb_set_input_focus(c, XCB_INPUT_FOCUS_POINTER_ROOT, w, XCB_CURRENT_TIME);
+    xcb_flush(c);
+    return 1;
+}
+
+// Usable screen size in pixels, for centering. Returns 1 on success.
+uint64_t quick_x11_screen_size(int32_t *out, uint64_t out_len) {
+    if (!out || out_len < 2) return 0;
+    xcb_connection_t *c = q_conn();
+    if (!c) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    out[0] = (int32_t)scr->width_in_pixels;
+    out[1] = (int32_t)scr->height_in_pixels;
+    return 1;
+}

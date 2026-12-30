@@ -1,0 +1,471 @@
+/// Expression and unit-conversion evaluator for the query field.
+///
+/// Pure: no services, no allocation beyond the returned unit string. `eval`
+/// answers `.None` whenever the query is not an expression, which is the common
+/// case — every keystroke runs through here before anything else is searched.
+namespace quick.calc
+
+/// A successful evaluation. `unit` is empty for plain arithmetic.
+pub struct Answer {
+    pub value: f64
+    pub unit: str
+}
+
+/// Cursor over the query. `ok` latches false on the first parse fault, so the
+/// recursive descent can keep returning without threading a Result through
+/// every level.
+priv struct P {
+    s: str
+    i: u64 = 0u64
+    ok: bool = true
+    /// Whether anything more interesting than a single literal was seen. A bare
+    /// number is not an expression, so typing `2` must not outrank the apps.
+    saw_op: bool = false
+}
+
+priv fn P.at(p: P) -> u8 {
+    if p.i < p.s.len() { p.s.byte(p.i) } else { 0u8 }
+}
+
+priv fn P.skip_ws(mut p: P) {
+    while p.i < p.s.len() && (p.s.byte(p.i) == 32u8 || p.s.byte(p.i) == 9u8) {
+        p.i += 1u64
+    }
+}
+
+priv fn P.eat(mut p: P, c: u8) -> bool {
+    p.skip_ws()
+    if p.at() == c {
+        p.i += 1u64
+        return true
+    }
+    false
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+// expr := term (('+' | '-') term)*
+priv fn parse_expr(mut p: P) -> f64 {
+    let acc = parse_term(mut p)
+    loop {
+        p.skip_ws()
+        let c = p.at()
+        if c == 43u8 {
+            p.i += 1u64
+            p.saw_op = true
+            acc = acc + parse_term(mut p)
+        } else if c == 45u8 {
+            p.i += 1u64
+            p.saw_op = true
+            acc = acc - parse_term(mut p)
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+// term := power (('*' | '/' | '%') power)*
+priv fn parse_term(mut p: P) -> f64 {
+    let acc = parse_power(mut p)
+    loop {
+        p.skip_ws()
+        let c = p.at()
+        if c == 42u8 {
+            p.i += 1u64
+            p.saw_op = true
+            acc = acc * parse_power(mut p)
+        } else if c == 47u8 {
+            p.i += 1u64
+            p.saw_op = true
+            let d = parse_power(mut p)
+            if d == 0.0 {
+                p.ok = false
+                return 0.0
+            }
+            acc = acc / d
+        } else if c == 37u8 {
+            p.i += 1u64
+            p.saw_op = true
+            let d = parse_power(mut p)
+            if d == 0.0 {
+                p.ok = false
+                return 0.0
+            }
+            acc = acc - d * (acc / d).trunc()
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+// power := unary ('^' power)?   -- right associative
+priv fn parse_power(mut p: P) -> f64 {
+    let base = parse_unary(mut p)
+    p.skip_ws()
+    if p.at() == 94u8 {
+        p.i += 1u64
+        p.saw_op = true
+        return base.pow(parse_power(mut p))
+    }
+    base
+}
+
+priv fn parse_unary(mut p: P) -> f64 {
+    p.skip_ws()
+    let c = p.at()
+    if c == 45u8 {
+        p.i += 1u64
+        p.saw_op = true
+        return 0.0 - parse_unary(mut p)
+    }
+    if c == 43u8 {
+        p.i += 1u64
+        return parse_unary(mut p)
+    }
+    parse_primary(mut p)
+}
+
+priv fn parse_primary(mut p: P) -> f64 {
+    p.skip_ws()
+    let c = p.at()
+    if c == 40u8 {
+        p.i += 1u64
+        p.saw_op = true
+        let v = parse_expr(mut p)
+        if !p.eat(41u8) { p.ok = false }
+        return v
+    }
+    if is_digit(c) || (c == 46u8 && is_digit(p.s.byte(p.i + 1u64))) {
+        return parse_number(mut p)
+    }
+    if is_alpha(c) {
+        return parse_word(mut p)
+    }
+    p.ok = false
+    0.0
+}
+
+priv fn parse_number(mut p: P) -> f64 {
+    let start = p.i
+    while is_digit(p.at()) { p.i += 1u64 }
+    if p.at() == 46u8 {
+        p.i += 1u64
+        while is_digit(p.at()) { p.i += 1u64 }
+    }
+    // Exponent, only when a digit (optionally signed) follows the e.
+    let c = lower(p.at())
+    if c == 101u8 {
+        let save = p.i
+        p.i += 1u64
+        if p.at() == 43u8 || p.at() == 45u8 { p.i += 1u64 }
+        if is_digit(p.at()) {
+            while is_digit(p.at()) { p.i += 1u64 }
+        } else {
+            p.i = save
+        }
+    }
+    let text = p.s[start..p.i]
+    if text.is_empty() {
+        p.ok = false
+        return 0.0
+    }
+    std.num.parse_f64(text) ?? { p.ok = false; 0.0 }
+}
+
+/// A constant, or a function call like `sqrt(2)`.
+priv fn parse_word(mut p: P) -> f64 {
+    let start = p.i
+    while is_alpha(p.at()) || is_digit(p.at()) { p.i += 1u64 }
+    let name = std.text.ascii_lower_str(p.s[start..p.i].clone())
+
+    match name {
+        "pi" => return std.f64.PI
+        "e" => return std.f64.E
+        "tau" => return std.f64.TAU
+        _ => ()
+    }
+
+    if !p.eat(40u8) {
+        p.ok = false
+        return 0.0
+    }
+    p.saw_op = true
+    let a = parse_expr(mut p)
+    let b = 0.0
+    let two = false
+    if p.eat(44u8) {
+        b = parse_expr(mut p)
+        two = true
+    }
+    if !p.eat(41u8) {
+        p.ok = false
+        return 0.0
+    }
+    apply(mut p, name, a, b, two)
+}
+
+priv fn apply(mut p: P, name: str, a: f64, b: f64, two: bool) -> f64 {
+    if two {
+        match name {
+            "min" => return if a < b { a } else { b }
+            "max" => return if a > b { a } else { b }
+            "log" => {
+                if a <= 0.0 || b <= 0.0 || b == 1.0 {
+                    p.ok = false
+                    return 0.0
+                }
+                return a.ln() / b.ln()
+            }
+            _ => {
+                p.ok = false
+                return 0.0
+            }
+        }
+    }
+    let deg = std.f64.PI / 180.0
+    match name {
+        // std.f64 has no sqrt; pow(0.5) is the same for the non-negative domain
+        // this guards to.
+        "sqrt" => if a < 0.0 { p.ok = false; 0.0 } else { a.pow(0.5) }
+        "cbrt" => a.cbrt()
+        "abs" => if a < 0.0 { 0.0 - a } else { a }
+        "floor" => a.floor()
+        "ceil" => a.ceil()
+        "round" => a.round()
+        "trunc" => a.trunc()
+        "exp" => a.exp()
+        "ln" => if a <= 0.0 { p.ok = false; 0.0 } else { a.ln() }
+        "log" => if a <= 0.0 { p.ok = false; 0.0 } else { a.log10() }
+        "log2" => if a <= 0.0 { p.ok = false; 0.0 } else { a.log2() }
+        "log10" => if a <= 0.0 { p.ok = false; 0.0 } else { a.log10() }
+        "sin" => a.sin()
+        "cos" => a.cos()
+        "tan" => a.tan()
+        "sind" => (a * deg).sin()
+        "cosd" => (a * deg).cos()
+        "tand" => (a * deg).tan()
+        "sinh" => a.sinh()
+        "cosh" => a.cosh()
+        "tanh" => a.tanh()
+        "asin" => if a < 0.0 - 1.0 || a > 1.0 { p.ok = false; 0.0 } else { a.asin() }
+        "acos" => if a < 0.0 - 1.0 || a > 1.0 { p.ok = false; 0.0 } else { a.acos() }
+        "atan" => a.atan()
+        _ => {
+            p.ok = false
+            0.0
+        }
+    }
+}
+
+/// One convertible unit: `base = value * factor + offset`.
+priv struct Unit {
+    sym: str
+    /// Units only convert within the same dimension.
+    dim: u8
+    factor: f64
+    offset: f64 = 0.0
+}
+
+priv const DIM_LEN: u8 = 1u8
+priv const DIM_MASS: u8 = 2u8
+priv const DIM_TEMP: u8 = 3u8
+priv const DIM_DATA: u8 = 4u8
+priv const DIM_TIME: u8 = 5u8
+
+priv fn unit_of(name: str) -> Option<Unit> {
+    match name {
+        "mm" => .Some(Unit { sym: "mm", dim: DIM_LEN, factor: 0.001 })
+        "cm" => .Some(Unit { sym: "cm", dim: DIM_LEN, factor: 0.01 })
+        "m" => .Some(Unit { sym: "m", dim: DIM_LEN, factor: 1.0 })
+        "km" => .Some(Unit { sym: "km", dim: DIM_LEN, factor: 1000.0 })
+        "in" => .Some(Unit { sym: "in", dim: DIM_LEN, factor: 0.0254 })
+        "ft" => .Some(Unit { sym: "ft", dim: DIM_LEN, factor: 0.3048 })
+        "yd" => .Some(Unit { sym: "yd", dim: DIM_LEN, factor: 0.9144 })
+        "mi" => .Some(Unit { sym: "mi", dim: DIM_LEN, factor: 1609.344 })
+        "mg" => .Some(Unit { sym: "mg", dim: DIM_MASS, factor: 0.000001 })
+        "g" => .Some(Unit { sym: "g", dim: DIM_MASS, factor: 0.001 })
+        "kg" => .Some(Unit { sym: "kg", dim: DIM_MASS, factor: 1.0 })
+        "t" => .Some(Unit { sym: "t", dim: DIM_MASS, factor: 1000.0 })
+        "oz" => .Some(Unit { sym: "oz", dim: DIM_MASS, factor: 0.028349523125 })
+        "lb" => .Some(Unit { sym: "lb", dim: DIM_MASS, factor: 0.45359237 })
+        "st" => .Some(Unit { sym: "st", dim: DIM_MASS, factor: 6.35029318 })
+        "c" => .Some(Unit { sym: "C", dim: DIM_TEMP, factor: 1.0, offset: 273.15 })
+        "f" => .Some(Unit { sym: "F", dim: DIM_TEMP, factor: 0.5555555555555556, offset: 255.3722222222222 })
+        "k" => .Some(Unit { sym: "K", dim: DIM_TEMP, factor: 1.0 })
+        "b" => .Some(Unit { sym: "B", dim: DIM_DATA, factor: 1.0 })
+        "kb" => .Some(Unit { sym: "kB", dim: DIM_DATA, factor: 1000.0 })
+        "mb" => .Some(Unit { sym: "MB", dim: DIM_DATA, factor: 1000000.0 })
+        "gb" => .Some(Unit { sym: "GB", dim: DIM_DATA, factor: 1000000000.0 })
+        "tb" => .Some(Unit { sym: "TB", dim: DIM_DATA, factor: 1000000000000.0 })
+        "kib" => .Some(Unit { sym: "KiB", dim: DIM_DATA, factor: 1024.0 })
+        "mib" => .Some(Unit { sym: "MiB", dim: DIM_DATA, factor: 1048576.0 })
+        "gib" => .Some(Unit { sym: "GiB", dim: DIM_DATA, factor: 1073741824.0 })
+        "tib" => .Some(Unit { sym: "TiB", dim: DIM_DATA, factor: 1099511627776.0 })
+        "ms" => .Some(Unit { sym: "ms", dim: DIM_TIME, factor: 0.001 })
+        "s" => .Some(Unit { sym: "s", dim: DIM_TIME, factor: 1.0 })
+        "min" => .Some(Unit { sym: "min", dim: DIM_TIME, factor: 60.0 })
+        "h" => .Some(Unit { sym: "h", dim: DIM_TIME, factor: 3600.0 })
+        "d" => .Some(Unit { sym: "d", dim: DIM_TIME, factor: 86400.0 })
+        "wk" => .Some(Unit { sym: "wk", dim: DIM_TIME, factor: 604800.0 })
+        _ => .None
+    }
+}
+
+/// Splits `<expr> <unit> to <unit>` on the last ` to ` or ` in ` separator.
+priv fn split_conversion(q: str) -> Option<(str, str)> {
+    let lowered = std.text.ascii_lower_str(q)
+    let at = lowered.find(" to ") ?? (lowered.find(" in ") ?? std.u64.MAX)
+    if at == std.u64.MAX { return .None }
+    let width: u64 = 4u64
+    .Some((q[0u64..at].clone(), q[at + width..q.len()].clone()))
+}
+
+/// Trailing alphabetic run of `s`, as `(head, unit)`.
+priv fn split_trailing_unit(s: str) -> (str, str) {
+    let end = s.len()
+    let i = end
+    while i > 0u64 && is_alpha(s.byte(i - 1u64)) { i -= 1u64 }
+    (s[0u64..i].clone(), s[i..end].clone())
+}
+
+/// Evaluates `q`. `.None` when `q` is not an expression, which includes a bare
+/// number, a bare word, trailing garbage, division by zero, and a domain error.
+pub fn eval(q: str) -> Option<Answer> {
+    let trimmed = q.trim()
+    if trimmed.is_empty() { return .None }
+
+    if split_conversion(trimmed) is .Some(parts) {
+        let (left, right) = parts
+        let (head, from_raw) = split_trailing_unit(left.trim())
+        let from = unit_of(std.text.ascii_lower_str(from_raw))
+        let to = unit_of(std.text.ascii_lower_str(right.trim()))
+        if from is .Some(fu) && to is .Some(tu) && fu.dim == tu.dim {
+            if eval_operand(head.trim()) is .Some(v) {
+                let base = v * fu.factor + fu.offset
+                return .Some(Answer { value: (base - tu.offset) / tu.factor, unit: tu.sym })
+            }
+        }
+        return .None
+    }
+
+    let v = eval_bare(trimmed)
+    if v is .Some(x) { .Some(Answer { value: x, unit: "" }) } else { .None }
+}
+
+/// Evaluates arithmetic only. Unlike `eval` this accepts a bare number, because
+/// the left side of a conversion (`12 km to mi`) legitimately is one.
+priv fn eval_bare(src: str) -> Option<f64> {
+    if src.is_empty() { return .None }
+    let p = P { s: src.clone() }
+    let v = parse_expr(mut p)
+    p.skip_ws()
+    if !p.ok || p.i != p.s.len() { return .None }
+    if !p.saw_op { return .None }
+    if v != v { return .None }
+    .Some(v)
+}
+
+/// Same as `eval_bare` but accepts a lone literal; used for conversion operands.
+priv fn eval_operand(src: str) -> Option<f64> {
+    if src.is_empty() { return .None }
+    let p = P { s: src.clone() }
+    let v = parse_expr(mut p)
+    p.skip_ws()
+    if !p.ok || p.i != p.s.len() { return .None }
+    if v != v { return .None }
+    .Some(v)
+}
+
+/// Formats a result the way the panel shows it: up to 10 significant digits,
+/// trailing zeros trimmed, thousands separators on the integer part.
+pub fn show(a: Answer) -> str {
+    let out = format_number(a.value)
+    if a.unit.is_empty() { out } else { "${out} ${a.unit}" }
+}
+
+priv fn format_number(v: f64) -> str {
+    let neg = v < 0.0
+    let x = if neg { 0.0 - v } else { v }
+    // Integers below 2^53 print exactly, with separators and no decimal point.
+    if x == x.trunc() && x < 9007199254740992.0 {
+        let digits = group(x.to_u64())
+        return if neg { "-${digits}" } else { digits }
+    }
+    let s = std.text.show(v)
+    s
+}
+
+/// Groups an integer with `,` every three digits.
+priv fn group(n: u64) -> str {
+    let raw = std.text.show(n)
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out = ""
+    let lead = len % 3u64
+    if lead > 0u64 { out.push(raw[0u64..lead]) }
+    let i = lead
+    while i < len {
+        if !out.is_empty() { out.push(",") }
+        out.push(raw[i..i + 3u64])
+        i += 3u64
+    }
+    out
+}
+
+test "arithmetic honors precedence and associativity" {
+    assert eval("2+2") is .Some(a) && a.value == 4.0
+    assert eval("2+3*4") is .Some(b) && b.value == 14.0
+    assert eval("(2+3)*4") is .Some(c) && c.value == 20.0
+    assert eval("2^3^2") is .Some(d) && d.value == 512.0
+    assert eval("10-4-3") is .Some(e) && e.value == 3.0
+    assert eval("-5+8") is .Some(f) && f.value == 3.0
+}
+
+test "a bare literal or word is not an expression" {
+    assert eval("2") is .None
+    assert eval("firefox") is .None
+    assert eval("") is .None
+    assert eval("pi") is .None
+}
+
+test "garbage and domain errors produce no answer" {
+    assert eval("2+") is .None
+    assert eval("2 2") is .None
+    assert eval("1/0") is .None
+    assert eval("sqrt(-1)") is .None
+    assert eval("nope(2)") is .None
+    assert eval("(2+3") is .None
+}
+
+test "functions and constants evaluate" {
+    assert eval("sqrt(16)") is .Some(a) && a.value == 4.0
+    assert eval("max(3,9)") is .Some(b) && b.value == 9.0
+    assert eval("2*pi") is .Some(c) && c.value > 6.28 && c.value < 6.29
+    assert eval("abs(0-7)") is .Some(d) && d.value == 7.0
+}
+
+test "unit conversion crosses only within a dimension" {
+    assert eval("1 km to m") is .Some(a) && a.value == 1000.0 && a.unit == "m"
+    assert eval("100 c to f") is .Some(b) && b.value > 211.9 && b.value < 212.1
+    assert eval("1 gib to mib") is .Some(c) && c.value == 1024.0
+    assert eval("1 km to kg") is .None
+    assert eval("1 km to zz") is .None
+}
+
+test "conversion accepts an expression on the left" {
+    assert eval("2*3 km to m") is .Some(a) && a.value == 6000.0
+}
+
+test "formatting groups integers and keeps the unit" {
+    assert show(Answer { value: 1234567.0, unit: "" }) == "1,234,567"
+    assert show(Answer { value: 12.0, unit: "m" }) == "12 m"
+    assert show(Answer { value: 0.0 - 4096.0, unit: "" }) == "-4,096"
+}

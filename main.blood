@@ -1,13 +1,160 @@
+/// quick — a Spotlight-style launcher.
+///
+/// Milestone 1 (focus spike): a borderless floating panel that starts hidden,
+/// toggles on SIGUSR1, and hides on Escape. This exists to answer one question
+/// before any feature code is written: does a `FloatingPanel` opened with
+/// `PanelFocus.Activating` actually receive key events under GNOME 46 on X11?
 namespace quick
 
-pub fn greet() -> str {
-    "hello from quick\n"
+const PANEL_W: f32 = 720.0
+const PANEL_H: f32 = 72.0
+
+/// X11 window properties `pkg/ui` does not set for a focusable panel.
+/// Implemented in `x11_panel.c`.
+pub extern service X11 {
+    /// Strips decorations on our own window and returns its id, or 0.
+    fn style() -> u64 = "quick_x11_style"
+    /// Moves, raises and focuses the panel. Returns 1 on success.
+    fn present(wid: u64, x: i32, y: i32) -> u64 = "quick_x11_present"
+    /// Writes `(width, height)` in pixels. Returns 1 on success.
+    fn screen_size(mut out: [i32]) -> u64 = "quick_x11_screen_size"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+@derive(Copy, Eq, Show)
+enum Msg {
+    /// The signal fd became readable. Drained by the outer loop.
+    Woke
+    Hide
 }
 
-test "greets" {
-    assert greet() == "hello from quick\n"
+@derive(Copy)
+struct State {
+    visible: bool = false
+    /// Read-readiness fd of the signal watcher, or -1 before it is opened.
+    sig_fd: i32 = -1i32
+    /// Number of toggles so far, drawn in the panel to prove keys and signals land.
+    wakes: u64 = 0u64
+    /// Keystrokes seen, to prove the panel really holds keyboard focus.
+    keys: u64 = 0u64
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "quick", ui.app.WindowSpec {
+        kind: ui.app.WindowKind.FloatingPanel {
+            size: ui.Size { w: PANEL_W, h: PANEL_H }
+            focus: ui.PanelFocus.Activating
+            visible: s.visible
+        }
+    })
+    if s.sig_fd >= 0i32 { sh.fd(s.sig_fd, .Woke) }
+}
+
+fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.text("title", "quick — toggles: ${s.wakes}, keys: ${s.keys}", ui.StyleId.none())
+        v.text("hint", "Escape hides. Ctrl+Space toggles.", ui.StyleId.none())
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Hide)
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        // Visibility is flipped by the outer loop, which owns the watcher and
+        // knows how many signals actually arrived.
+        .Woke => ()
+        .Hide => s.visible = false
+    }
+}
+
+/// Centers the panel horizontally and puts its top edge at 22% of screen
+/// height, the proportion Spotlight uses, then raises and focuses it.
+fn place(wid: u64) needs { quick.X11 } {
+    if wid == 0u64 { return }
+    let size: [i32; 2] = [0i32, 0i32]
+    if quick.X11.screen_size(mut size) != 1u64 { return }
+    // ponytail: assumes one display at scale 1; per-monitor placement needs
+    // ui's DisplayMetrics, which the Runner does not lease out.
+    let x = (size[0] - PANEL_W.to_i32()) / 2i32
+    let y = size[1] * 22i32 / 100i32
+    let _ = quick.X11.present(wid, x, y)
+}
+
+/// Runs the resident daemon: opens the hidden panel and toggles it on SIGUSR1.
+fn run_daemon() -> u8 needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, quick.X11 } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
+    let fd = std.sys.Signals.poll_fd(watcher)
+    let state = State {}
+    if fd is .Some(f) { state.sig_fd = f.raw_fd() }
+    if state.sig_fd < 0i32 {
+        std.sys.SignalWatcher.close(move watcher)?
+        std.sys.Stdio.eprintln("quick: signal watcher exposes no pollable fd")
+        return 1u8
+    }
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let wid: u64 = 0u64
+    // Frames spent re-asserting placement and focus after a show. The map is
+    // applied by the shell diff inside `next`, so the first present can race it.
+    // ponytail: two frames beats tracking map events; revisit only if it flickers.
+    let present_ticks: u8 = 0u8
+
+    while r.next(mut state, shell, draw, update) {
+        // The window exists after the first shell pass. Strip decorations once,
+        // while it is still unmapped: doing it after a map makes mutter withdraw
+        // and remap, which desyncs `ui`'s idea of visibility.
+        if wid == 0u64 { wid = quick.X11.style() }
+
+        if state.visible {
+            if present_ticks < 2u8 {
+                present_ticks += 1u8
+                place(wid)
+            }
+        } else {
+            present_ticks = 0u8
+        }
+
+        // The runner returns after each batch, including the one the signal fd
+        // woke. Drain every pending signal and toggle once per signal, so two
+        // fast presses open and then close rather than collapsing into one.
+        // `??` rather than `?`: an early exit here would leak the linear watcher.
+        loop {
+            let got = std.sys.Signals.try_recv(watcher) ?? std.Option<std.sys.Signal>.None
+            if got is .None { break }
+            state.visible = !state.visible
+            state.wakes += 1u64
+        }
+    }
+    std.sys.SignalWatcher.close(move watcher)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0u64 { args[0] } else { "daemon" }
+        match cmd {
+            "daemon" => provide { ui.WindowHost, std.sys.Signals.Live, quick.X11 } {
+                try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
+            }
+            _ => {
+                let _ = try std.sys.Stdio.write_out("usage: quick daemon\n")
+                2u8
+            }
+        }
+    }
+}
+
+test "a fresh panel starts hidden" {
+    let s = State {}
+    assert !s.visible && s.wakes == 0u64
+}
+
+test "hide clears visibility" {
+    let s = State { visible: true }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Hide, mut cmds)
+    assert !s.visible
 }
