@@ -1,0 +1,148 @@
+/// Binds Ctrl+Space and arranges for the daemon to start at login.
+///
+/// GNOME keeps custom shortcuts as a list of dconf paths in one key, plus a
+/// child schema per path. Editing that list is fiddly and easy to get wrong in
+/// a way that silently drops someone's existing shortcuts, so `merged_list` and
+/// `pruned_list` are pure and tested; everything else is just invoking
+/// `gsettings` and writing a file.
+namespace quick.install
+
+pub const SCHEMA: str = "org.gnome.settings-daemon.plugins.media-keys"
+pub const CHILD_SCHEMA: str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:"
+pub const KEY_PATH: str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/quick/"
+pub const BINDING: str = "<Control>space"
+
+/// Appends `path` to a `gsettings` string-array value, leaving it untouched if
+/// already present. An empty list reads back as `@as []`, not `[]`.
+pub fn merged_list(current: str, path: str) -> str {
+    let cur = current.trim()
+    if cur.contains(path) { return cur.clone() }
+    if cur.is_empty() || cur.starts_with("@as") || cur == "[]" {
+        return "['${path}']"
+    }
+    if !cur.ends_with("]") { return "['${path}']" }
+    let head = cur[0u64..cur.len() - 1u64].clone()
+    "${head}, '${path}']"
+}
+
+/// Removes `path` from a `gsettings` string-array value. Returns `@as []` when
+/// nothing is left, which is what GNOME itself writes for an empty list.
+pub fn pruned_list(current: str, path: str) -> str {
+    let cur = current.trim()
+    if !cur.contains(path) { return cur.clone() }
+    if !cur.starts_with("[") || !cur.ends_with("]") { return "@as []" }
+    let inner = cur[1u64..cur.len() - 1u64].clone()
+    let parts = inner.split(",")
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && !p.contains(path) { kept.push(p.clone()) }
+        i += 1u64
+    }
+    if kept.len() == 0u64 { return "@as []" }
+    "[${std.text.join(kept, ", ")}]"
+}
+
+/// The autostart entry that starts the daemon at login.
+pub fn autostart_body(exe: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${exe} daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n"
+}
+
+pub fn autostart_path(home: str) -> str {
+    // Built directly rather than via std.path.join, which pulls in host
+    // effects for platform flavor. This tool is Linux/GNOME only.
+    "${home}/.config/autostart/quick.desktop"
+}
+
+priv fn gsettings(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(std.sys.argv_command(argv))? } catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    let _ = out
+    true
+}
+
+priv fn gsettings_get(argv: Vec<str>) -> str needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(std.sys.argv_command(argv))? } catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout.trim().clone()
+}
+
+/// Binds Ctrl+Space to `<exe> toggle` and writes the autostart entry.
+/// Idempotent: running it twice leaves exactly one binding.
+pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let current = gsettings_get(["gsettings", "get", SCHEMA, "custom-keybindings"])
+    let merged = merged_list(current, KEY_PATH)
+    if !gsettings(["gsettings", "set", SCHEMA, "custom-keybindings", merged]) { return false }
+
+    let target = "${CHILD_SCHEMA}${KEY_PATH}"
+    if !gsettings(["gsettings", "set", target.clone(), "name", "quick"]) { return false }
+    if !gsettings(["gsettings", "set", target.clone(), "command", "${exe} toggle"]) { return false }
+    if !gsettings(["gsettings", "set", target, "binding", BINDING]) { return false }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let dir = "${home}/.config/autostart"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text(autostart_path(home), autostart_body(exe))? } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    true
+}
+
+/// Removes the keybinding and the autostart entry.
+pub fn uninstall() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let current = gsettings_get(["gsettings", "get", SCHEMA, "custom-keybindings"])
+    let pruned = pruned_list(current, KEY_PATH)
+    let ok = gsettings(["gsettings", "set", SCHEMA, "custom-keybindings", pruned])
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let _ = try { std.sys.Fs.remove(autostart_path(home))? } catch { std.sys.IoError { .. } => () }
+    }
+    ok
+}
+
+test "an empty list gains our path" {
+    assert merged_list("@as []", KEY_PATH) == "['${KEY_PATH}']"
+    assert merged_list("[]", KEY_PATH) == "['${KEY_PATH}']"
+    assert merged_list("", KEY_PATH) == "['${KEY_PATH}']"
+}
+
+test "installing twice does not duplicate the binding" {
+    let once = merged_list("@as []", KEY_PATH)
+    assert merged_list(once, KEY_PATH) == once
+}
+
+test "an existing shortcut is preserved, never clobbered" {
+    let other = "['/org/gnome/other/']"
+    let merged = merged_list(other, KEY_PATH)
+    assert merged.contains("/org/gnome/other/")
+    assert merged.contains(KEY_PATH)
+    assert merged.starts_with("[") && merged.ends_with("]")
+}
+
+test "pruning removes only our path" {
+    let both = "['/org/gnome/other/', '${KEY_PATH}']"
+    let pruned = pruned_list(both, KEY_PATH)
+    assert pruned.contains("/org/gnome/other/")
+    assert !pruned.contains(KEY_PATH)
+}
+
+test "pruning the only entry yields an empty list" {
+    assert pruned_list("['${KEY_PATH}']", KEY_PATH) == "@as []"
+    // Already absent, so nothing changes.
+    assert pruned_list("@as []", KEY_PATH) == "@as []"
+}
+
+test "the autostart entry launches the daemon and stays hidden" {
+    let body = autostart_body("/usr/bin/quick")
+    assert body.contains("Exec=/usr/bin/quick daemon")
+    assert body.contains("NoDisplay=true")
+    assert body.starts_with("[Desktop Entry]")
+    assert autostart_path("/home/x") == "/home/x/.config/autostart/quick.desktop"
+}
