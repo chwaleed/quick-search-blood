@@ -1,0 +1,108 @@
+/// The searchable universe: one `Item` per thing the panel can act on, and the
+/// cheap presence mask that lets ranking reject most of the index with a single
+/// AND before any string work happens.
+namespace quick.catalog
+
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Calc
+    App
+    Setting
+    Folder
+    File
+    Command
+    Web
+}
+
+/// Ranking weight per kind, from §7 of the design. `Calc` and `Web` bypass
+/// scoring entirely — one is pinned first, the other last — so they weigh 0.
+pub fn Kind.weight(k: Kind) -> i64 {
+    match k {
+        .App => 100i64
+        .Setting => 80i64
+        .Folder => 40i64
+        .File => 30i64
+        .Command => 20i64
+        .Calc => 0i64
+        .Web => 0i64
+    }
+}
+
+pub struct Item {
+    pub kind: Kind
+    /// Shown as the row label, in its original case.
+    pub title: str
+    /// Shown right-aligned and dimmed: a comment for apps, a path for files.
+    pub subtitle: str
+    /// What `exec` acts on: a command line for apps, a path for files.
+    pub action: str
+    /// `title` lowercased, plus any extra match text (keywords, wm class),
+    /// space-separated. Matching reads only this.
+    pub haystack: str
+    /// Set of characters present in `haystack`; see `mask_of`.
+    pub mask: u64
+    /// Launch under a terminal emulator.
+    pub terminal: bool = false
+}
+
+/// Builds an item, computing the haystack and mask once at index time so the
+/// per-keystroke path never lowercases anything.
+pub fn Item.new(kind: Kind, move title: str, move subtitle: str, move action: str, extra: str) -> Item {
+    let hay = std.text.ascii_lower_str(title)
+    if !extra.is_empty() {
+        hay.push(" ")
+        hay.push(std.text.ascii_lower_str(extra))
+    }
+    let mask = mask_of(hay)
+    Item { kind, title: move title, subtitle: move subtitle, action: move action, haystack: move hay, mask }
+}
+
+/// Bit 0..25 for `a`..`z`, bit 26..35 for `0`..`9`, bit 36 for anything else.
+/// A query whose mask has bits outside an item's mask cannot be a subsequence
+/// of it, so `(q & !item) != 0` rejects without touching the string.
+pub fn mask_of(s: str) -> u64 {
+    let m: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            m = m | (1u64 << (c - 97u8).to_u64())
+        } else if c >= 65u8 && c <= 90u8 {
+            m = m | (1u64 << (c - 65u8).to_u64())
+        } else if c >= 48u8 && c <= 57u8 {
+            m = m | (1u64 << (26u64 + (c - 48u8).to_u64()))
+        } else if c != 32u8 {
+            m = m | (1u64 << 36u64)
+        }
+        i += 1u64
+    }
+    m
+}
+
+/// Whether `item_mask` could contain every character of `query_mask`.
+pub fn mask_admits(item_mask: u64, query_mask: u64) -> bool {
+    (query_mask & ~item_mask) == 0u64
+}
+
+test "the mask covers letters, digits and other, ignoring spaces and case" {
+    assert mask_of("ab") == mask_of("BA")
+    assert mask_of("a") != mask_of("b")
+    assert mask_of(" ") == 0u64
+    assert mask_of("a0") == (mask_of("a") | mask_of("0"))
+    assert mask_of("-") == (1u64 << 36u64)
+}
+
+test "a mask admits only subsets" {
+    let fire = mask_of("firefox")
+    assert mask_admits(fire, mask_of("fox"))
+    assert mask_admits(fire, mask_of("ff"))
+    assert !mask_admits(fire, mask_of("chrome"))
+    assert mask_admits(fire, 0u64)
+}
+
+test "an item lowercases its haystack and folds in extra match text" {
+    let it = Item.new(.App, "Firefox", "Web Browser", "firefox %u", "Browser Internet")
+    assert it.title == "Firefox"
+    assert it.haystack == "firefox browser internet"
+    assert mask_admits(it.mask, mask_of("internet"))
+}

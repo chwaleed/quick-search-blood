@@ -1,0 +1,372 @@
+/// Indexes installed applications from `.desktop` files, per the freedesktop
+/// Desktop Entry spec.
+///
+/// `parse_entry` is pure so every rule in §6.1 of the design gets a test with a
+/// fixture body; `scan` adds only directory walking and the `TryExec` lookup.
+namespace quick.apps
+
+/// A parsed entry, before the `TryExec` check that needs `$PATH`.
+pub struct Parsed {
+    pub item: quick.catalog.Item
+    /// Binary that must exist on `$PATH` for the entry to count, or empty.
+    pub try_exec: str
+}
+
+/// Field codes the spec says to drop from `Exec`; `%%` becomes a literal `%`.
+priv fn is_field_code(c: u8) -> bool {
+    c == 102u8 || c == 70u8      // f F
+        || c == 117u8 || c == 85u8   // u U
+        || c == 100u8 || c == 68u8   // d D
+        || c == 110u8 || c == 78u8   // n N
+        || c == 105u8                // i
+        || c == 99u8                 // c
+        || c == 107u8                // k
+        || c == 118u8                // v
+        || c == 109u8                // m
+}
+
+/// Strips `Exec` field codes, collapsing the whitespace they leave behind.
+pub fn strip_field_codes(exec: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < exec.len() {
+        let c = exec.byte(i)
+        if c == 37u8 && i + 1u64 < exec.len() {
+            let n = exec.byte(i + 1u64)
+            if n == 37u8 {
+                out.push("%")
+                i += 2u64
+                continue
+            }
+            if is_field_code(n) {
+                i += 2u64
+                // The code sat between separators; drop the run it leaves
+                // behind so `app --flag %F --x` keeps single spacing. Only the
+                // gap the code created is collapsed, so spaces inside a quoted
+                // argument are left alone.
+                if out.len() > 0u64 && out.byte(out.len() - 1u64) == 32u8 {
+                    while i < exec.len() && exec.byte(i) == 32u8 { i += 1u64 }
+                }
+                continue
+            }
+        }
+        out.push(exec[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out.trim()
+}
+
+/// Splits a `key=value` line. `.None` when there is no `=`.
+priv fn split_kv(line: str) -> Option<(str, str)> {
+    let at = line.find("=") ?? std.u64.MAX
+    if at == std.u64.MAX { return .None }
+    .Some((line[0u64..at].trim().clone(), line[at + 1u64..line.len()].trim().clone()))
+}
+
+/// Splits `Name[en_US]` into `("Name", "en_US")`. Bare keys yield an empty tag.
+priv fn split_locale(key: str) -> (str, str) {
+    let open = key.find("[") ?? std.u64.MAX
+    if open == std.u64.MAX || !key.ends_with("]") {
+        return (key.clone(), "")
+    }
+    (key[0u64..open].clone(), key[open + 1u64..key.len() - 1u64].clone())
+}
+
+/// Index of `want` in `list`, or `std.u64.MAX`.
+priv fn index_of(list: [str], want: str) -> u64 {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == want { return i }
+        i += 1u64
+    }
+    std.u64.MAX
+}
+
+/// Whether any of `desktops` appears in the `;`-separated `list`.
+priv fn lists_any(list: str, desktops: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < desktops.len() {
+        let parts = list.split(";")
+        let j: u64 = 0u64
+        while j < parts.len() {
+            if std.text.eq_ignore_ascii_case(parts[j].trim(), desktops[i]) { return true }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses one `.desktop` body. `locales` is most-specific-first (`["en_US",
+/// "en"]`); `desktops` is `$XDG_CURRENT_DESKTOP` split on `:`.
+///
+/// `.None` for anything that must not appear in a launcher: a non-Application
+/// type, `NoDisplay`, `Hidden`, a desktop-environment mismatch, or a missing
+/// `Name`/`Exec`. A malformed line is skipped rather than failing the file.
+pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.apps.Parsed> {
+    let in_entry = false
+    let kind = ""
+    let name = ""
+    let name_rank = std.u64.MAX
+    let name_loc = ""
+    let comment = ""
+    let generic = ""
+    let exec = ""
+    let try_exec = ""
+    let keywords = ""
+    let wm_class = ""
+    let only_show = ""
+    let not_show = ""
+    let terminal = false
+    let no_display = false
+    let hidden = false
+
+    let lines = text.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        li += 1u64
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry { continue }
+        let kv = split_kv(line)
+        if kv is .None { continue }
+        let (key, value) = kv ?? ("", "")
+        let (base, tag) = split_locale(key)
+        match base {
+            "Type" => kind = value.clone()
+            "Name" => {
+                if tag.is_empty() {
+                    name = value.clone()
+                } else {
+                    let r = index_of(locales, tag)
+                    if r < name_rank {
+                        name_rank = r
+                        name_loc = value.clone()
+                    }
+                }
+            }
+            "Comment" => if tag.is_empty() { comment = value.clone() }
+            "GenericName" => if tag.is_empty() { generic = value.clone() }
+            "Exec" => exec = value.clone()
+            "TryExec" => try_exec = value.clone()
+            "Keywords" => if tag.is_empty() { keywords = value.replace(";", " ") }
+            "StartupWMClass" => wm_class = value.clone()
+            "OnlyShowIn" => only_show = value.clone()
+            "NotShowIn" => not_show = value.clone()
+            "Terminal" => terminal = value == "true"
+            "NoDisplay" => no_display = value == "true"
+            "Hidden" => hidden = value == "true"
+            _ => ()
+        }
+    }
+
+    if kind != "Application" { return .None }
+    if no_display || hidden { return .None }
+    if !only_show.is_empty() && !lists_any(only_show, desktops) { return .None }
+    if !not_show.is_empty() && lists_any(not_show, desktops) { return .None }
+
+    let title = if !name_loc.is_empty() { name_loc } else { name }
+    if title.is_empty() { return .None }
+
+    let command = strip_field_codes(exec)
+    if command.is_empty() { return .None }
+
+    let subtitle = if !comment.is_empty() { comment } else { generic }
+    let extra = "${keywords} ${wm_class}".trim()
+    let item = quick.catalog.Item.new(.App, move title, move subtitle, move command, extra)
+    item.terminal = terminal
+    .Some(quick.apps.Parsed { item, try_exec })
+}
+
+/// `$LANG`-derived locale preferences, most specific first.
+pub fn locales_from(lang: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if lang.is_empty() { return out }
+    // `en_US.UTF-8@mod` -> `en_US`, then `en`.
+    let cut = lang.clone()
+    let dot = cut.find(".") ?? std.u64.MAX
+    if dot != std.u64.MAX { cut = cut[0u64..dot].clone() }
+    let at = cut.find("@") ?? std.u64.MAX
+    if at != std.u64.MAX { cut = cut[0u64..at].clone() }
+    if cut.is_empty() || cut == "C" || cut == "POSIX" { return out }
+    out.push(cut.clone())
+    let us = cut.find("_") ?? std.u64.MAX
+    if us != std.u64.MAX { out.push(cut[0u64..us].clone()) }
+    out
+}
+
+/// Directories holding `.desktop` files, most specific first.
+pub fn app_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data_home = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data_home.is_empty() {
+        out.push(std.path.join(data_home, "applications"))
+    } else if !home.is_empty() {
+        out.push(std.path.join(std.path.join(home, ".local/share"), "applications"))
+    }
+    let dirs = std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    let parts = dirs.split(":")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if !parts[i].is_empty() { out.push(std.path.join(parts[i], "applications")) }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether `name` resolves to an executable on `$PATH`. An absolute path is
+/// checked directly, matching `TryExec` semantics.
+pub fn on_path(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() { return true }
+    if name.starts_with("/") { return std.sys.Fs.exists(name) ?? false }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let parts = path.split(":")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if !parts[i].is_empty() {
+            if std.sys.Fs.exists(std.path.join(parts[i], name)) ?? false { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Scans every application directory. Earlier directories win on desktop-file
+/// id, so a user override shadows the system entry. Unreadable directories and
+/// malformed files are skipped, never fatal.
+pub fn scan() -> Vec<quick.catalog.Item> needs { std.sys.Env, std.sys.Fs } {
+    let locales = locales_from(std.sys.Env.var("LANG") ?? "")
+    let desktops = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").split(":")
+    let seen = std.Set.new<str>()
+    let out: Vec<quick.catalog.Item> = []
+
+    let dirs = app_dirs()
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        let dir = dirs[di]
+        di += 1u64
+        let entries = std.sys.Fs.list(dir) ?? []
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let name = entries[ei].name.clone()
+            ei += 1u64
+            if !name.ends_with(".desktop") { continue }
+            if !seen.insert(name.clone()) { continue }
+            let body = std.sys.Fs.read_text(std.path.join(dir, name)) ?? ""
+            if body.is_empty() { continue }
+            if parse_entry(body, locales.view_of(), desktops.view_of()) is .Some(p) {
+                if on_path(p.try_exec) { out.push(p.item) }
+            }
+        }
+    }
+    out
+}
+
+priv const FIREFOX: str = """
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Firefox
+Name[de]=Feuerfuchs
+GenericName=Web Browser
+Comment=Browse the Web
+Keywords=Internet;WWW;Browser;
+Exec=firefox %u
+TryExec=firefox
+Terminal=false
+StartupWMClass=firefox
+"""
+
+test "a normal entry parses into a launchable item" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let .Some(p) = parse_entry(FIREFOX, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.title == "Firefox"
+    assert p.item.subtitle == "Browse the Web"
+    assert p.item.action == "firefox"
+    assert p.try_exec == "firefox"
+    assert !p.item.terminal
+    // Keywords and the WM class join the haystack, so "internet" finds it.
+    assert p.item.haystack.contains("internet")
+    assert p.item.haystack.contains("browser")
+}
+
+test "a localized name wins when its locale is preferred" {
+    let locales: Vec<str> = ["de"]
+    let desktops: Vec<str> = ["GNOME"]
+    let .Some(p) = parse_entry(FIREFOX, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.title == "Feuerfuchs"
+}
+
+test "entries a launcher must not show are rejected" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let no_display = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n"
+    let hidden = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n"
+    let link = "[Desktop Entry]\nType=Link\nName=X\nURL=http://x\n"
+    let no_exec = "[Desktop Entry]\nType=Application\nName=X\n"
+    let no_name = "[Desktop Entry]\nType=Application\nExec=x\n"
+    assert parse_entry(no_display, locales.view_of(), desktops.view_of()) is .None
+    assert parse_entry(hidden, locales.view_of(), desktops.view_of()) is .None
+    assert parse_entry(link, locales.view_of(), desktops.view_of()) is .None
+    assert parse_entry(no_exec, locales.view_of(), desktops.view_of()) is .None
+    assert parse_entry(no_name, locales.view_of(), desktops.view_of()) is .None
+}
+
+test "OnlyShowIn and NotShowIn respect the current desktop" {
+    let locales: Vec<str> = []
+    let gnome: Vec<str> = ["GNOME"]
+    let kde: Vec<str> = ["KDE"]
+    let only = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn=GNOME;Unity;\n"
+    let not = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn=GNOME;\n"
+    assert parse_entry(only, locales.view_of(), gnome.view_of()) is .Some(_)
+    assert parse_entry(only, locales.view_of(), kde.view_of()) is .None
+    assert parse_entry(not, locales.view_of(), gnome.view_of()) is .None
+    assert parse_entry(not, locales.view_of(), kde.view_of()) is .Some(_)
+}
+
+test "only the Desktop Entry group is read" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let body = "[Desktop Entry]\nType=Application\nName=Real\nExec=real\n[Desktop Action New]\nName=Fake\nExec=fake\n"
+    let .Some(p) = parse_entry(body, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.title == "Real" && p.item.action == "real"
+}
+
+test "a malformed line is skipped, not fatal" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let body = "[Desktop Entry]\ngarbage without an equals\nType=Application\nName=X\nExec=x\n\n# comment\n"
+    assert parse_entry(body, locales.view_of(), desktops.view_of()) is .Some(_)
+}
+
+test "exec field codes are stripped and %% survives" {
+    assert strip_field_codes("firefox %u") == "firefox"
+    assert strip_field_codes("gimp %U %i %c") == "gimp"
+    assert strip_field_codes("app --flag %F --x") == "app --flag --x"
+    assert strip_field_codes("echo 100%%") == "echo 100%"
+    assert strip_field_codes("plain") == "plain"
+}
+
+test "locale preferences narrow from specific to general" {
+    let l = locales_from("en_US.UTF-8")
+    assert l.len() == 2u64 && l[0] == "en_US" && l[1] == "en"
+    assert locales_from("C").len() == 0u64
+    assert locales_from("").len() == 0u64
+    let d = locales_from("de@euro")
+    assert d.len() == 1u64 && d[0] == "de"
+}
