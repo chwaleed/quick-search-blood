@@ -47,6 +47,28 @@ Pure modules (`calc`, `rank`, the daemon state machine) and service-injected
 modules (`apps`, `files` via `std.sys.MemFs`) test without `BLOOD_CC` at all.
 Only the panel and the daemon need the GPU toolchain.
 
+## Blood gotchas this project hit
+
+Every one of these cost a compile cycle. The checker is right each time.
+
+- `s[a..b]` on a `str` is a **borrowed view**. Storing, returning, or putting it
+  in a struct is refused as `view_escapes` — append `.clone()`.
+- Passing a read parameter into a struct field **moves** it (`moved_read_param`).
+  Use `p.clone()`, or declare the parameter `move p: str`.
+- Reusing a value after passing it to a function is `use_after_move`; `.clone()`
+  at every call but the last.
+- `linear` values (`std.sys.SignalWatcher`) must be consumed on **every** path,
+  including the one a `?` would take. Inside a loop holding one, use `??` rather
+  than `?` so no early exit can leak it.
+- `std.f64` has **no `sqrt`** — use `a.pow(0.5)`. Float math is methods on the
+  value (`a.ln()`, `a.floor()`), not `std.math.*` functions.
+- `std.path.join` pulls in host effects, so a function using it cannot run under
+  `--engine vm`. Build Linux-only paths with interpolation instead.
+- There is no `panic`. In tests, unwrap with
+  `let .Some(x) = e else { assert false; return }`.
+- `ui.TextTrim` has `None`/`Cap`, not `End`. There is no `spacer_flex`; use
+  `justify: .SpaceBetween`.
+
 ## Conventions
 
 - Commit everything to `main`. Do not create other branches.

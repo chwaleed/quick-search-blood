@@ -1,13 +1,9 @@
 /// quick — a Spotlight-style launcher.
 ///
-/// Milestone 1 (focus spike): a borderless floating panel that starts hidden,
-/// toggles on SIGUSR1, and hides on Escape. This exists to answer one question
-/// before any feature code is written: does a `FloatingPanel` opened with
-/// `PanelFocus.Activating` actually receive key events under GNOME 46 on X11?
+/// `quick daemon` stays resident holding the index and a pre-created hidden
+/// panel; `quick toggle` pokes it with SIGUSR1. Opening is then just mapping a
+/// window that already exists, which is what makes it feel instant.
 namespace quick
-
-const PANEL_W: f32 = 720.0
-const PANEL_H: f32 = 72.0
 
 /// X11 window properties `pkg/ui` does not set for a focusable panel.
 /// Implemented in `x11_panel.c`.
@@ -20,28 +16,90 @@ pub extern service X11 {
     fn screen_size(mut out: [i32]) -> u64 = "quick_x11_screen_size"
 }
 
-@derive(Copy, Eq, Show)
+/// Results kept per query. Beyond this the list is noise; the panel shows nine.
+const MAX_RESULTS: u64 = 24u64
+
+@derive(Clone, Show)
 enum Msg {
-    /// The signal fd became readable. Drained by the outer loop.
+    /// The signal fd became readable; the daemon loop drains it.
     Woke
-    Hide
+    Query { text: str }
+    Pick { index: u64 }
+    Next
+    Prev
+    Activate
+    Dismiss
 }
 
-@derive(Copy)
 struct State {
     visible: bool = false
     /// Read-readiness fd of the signal watcher, or -1 before it is opened.
     sig_fd: i32 = -1i32
-    /// Number of toggles so far, drawn in the panel to prove keys and signals land.
-    wakes: u64 = 0u64
-    /// Keystrokes seen, to prove the panel really holds keyboard focus.
-    keys: u64 = 0u64
+    query: str = ""
+    /// The whole searchable universe, built once at startup.
+    items: Vec<quick.catalog.Item> = []
+    /// What the panel draws, newest query only.
+    rows: Vec<quick.panel.Row> = []
+    /// Index into `items` per row, or `std.u64.MAX` for synthetic rows
+    /// (the calculator answer and the web-search fallback).
+    picks: Vec<u64> = []
+    selected: u64 = 0u64
+    /// Set by `update`, acted on by the daemon loop, which owns the services
+    /// that can actually spawn a process.
+    launch: bool = false
+}
+
+priv const SYNTHETIC: u64 = std.u64.MAX
+
+/// Rebuilds the result list for the current query.
+///
+/// Order follows the design: the calculator answer is pinned first when the
+/// query is an expression, then ranked items, then a single web-search row that
+/// is always last so it can never outrank something local.
+fn refresh(mut s: State) {
+    s.rows = []
+    s.picks = []
+    s.selected = 0u64
+    let q = s.query.trim()
+    if q.is_empty() { return }
+
+    if quick.calc.eval(q) is .Some(answer) {
+        s.rows.push(quick.panel.Row {
+            title: quick.calc.show(answer)
+            subtitle: "="
+            kind: .Calc
+        })
+        s.picks.push(SYNTHETIC)
+    }
+
+    let scored = quick.rank.rank(q, s.items.view_of(), MAX_RESULTS)
+    let i: u64 = 0u64
+    while i < scored.len() {
+        let ix = scored[i].index
+        if ix < s.items.len() {
+            let it = s.items[ix]
+            s.rows.push(quick.panel.Row {
+                title: it.title.clone()
+                subtitle: it.subtitle.clone()
+                kind: it.kind
+            })
+            s.picks.push(ix)
+        }
+        i += 1u64
+    }
+
+    s.rows.push(quick.panel.Row {
+        title: "Search the web for \"${q}\""
+        subtitle: ""
+        kind: .Web
+    })
+    s.picks.push(SYNTHETIC)
 }
 
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "quick", ui.app.WindowSpec {
         kind: ui.app.WindowKind.FloatingPanel {
-            size: ui.Size { w: PANEL_W, h: PANEL_H }
+            size: ui.Size { w: quick.panel.WIDTH, h: quick.panel.height_for(s.rows.view_of()) }
             focus: ui.PanelFocus.Activating
             visible: s.visible
         }
@@ -50,21 +108,67 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 }
 
 fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { pad: ui.Insets.all(20.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
-        v.text("title", "quick — toggles: ${s.wakes}, keys: ${s.keys}", ui.StyleId.none())
-        v.text("hint", "Escape hides. Ctrl+Space toggles.", ui.StyleId.none())
-    }
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Hide)
+    quick.panel.render(
+        mut v,
+        s.query,
+        s.rows.view_of(),
+        s.selected,
+        { t => Msg.Query { text: move t } },
+        { i => Msg.Pick { index: i } },
+    )
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Dismiss)
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Next)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Prev)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    match msg {
-        // Visibility is flipped by the outer loop, which owns the watcher and
-        // knows how many signals actually arrived.
-        .Woke => ()
-        .Hide => s.visible = false
+    match move msg {
+        // Showing is decided by the daemon loop, which owns the watcher; all
+        // this does is put the caret back in the field.
+        .Woke => cmds.focus(ui.key("panel").child("q"))
+        .Query { text } => {
+            s.query = move text
+            refresh(mut s)
+        }
+        .Pick { index } => {
+            s.selected = index
+            s.launch = true
+        }
+        .Next => {
+            if s.selected + 1u64 < s.rows.len() { s.selected += 1u64 }
+        }
+        .Prev => {
+            if s.selected > 0u64 { s.selected -= 1u64 }
+        }
+        .Activate => {
+            if s.rows.len() > 0u64 { s.launch = true }
+        }
+        // Escape clears a non-empty query first and only then hides, which is
+        // what Spotlight does.
+        .Dismiss => {
+            if !s.query.is_empty() {
+                s.query = ""
+                refresh(mut s)
+            } else {
+                s.visible = false
+            }
+        }
     }
+}
+
+/// Acts on the selected row. Runs in the daemon loop because it spawns.
+fn activate(s: State) needs { std.sys.Process, std.sys.Env } {
+    if s.selected >= s.rows.len() { return }
+    let kind = s.rows[s.selected].kind
+    if kind is .Calc { return }
+    if kind is .Web {
+        let _ = try { quick.exec.open_web(s.query.trim())? } catch { std.sys.IoError { .. } => () }
+        return
+    }
+    let ix = s.picks[s.selected]
+    if ix == SYNTHETIC || ix >= s.items.len() { return }
+    let _ = try { quick.exec.launch(s.items[ix])? } catch { std.sys.IoError { .. } => () }
 }
 
 /// Centers the panel horizontally and puts its top edge at 22% of screen
@@ -75,13 +179,17 @@ fn place(wid: u64) needs { quick.X11 } {
     if quick.X11.screen_size(mut size) != 1u64 { return }
     // ponytail: assumes one display at scale 1; per-monitor placement needs
     // ui's DisplayMetrics, which the Runner does not lease out.
-    let x = (size[0] - PANEL_W.to_i32()) / 2i32
+    let x = (size[0] - quick.panel.WIDTH.to_i32()) / 2i32
     let y = size[1] * 22i32 / 100i32
     let _ = quick.X11.present(wid, x, y)
 }
 
-/// Runs the resident daemon: opens the hidden panel and toggles it on SIGUSR1.
-fn run_daemon() -> u8 needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, quick.X11 } fails { std.sys.IoError } {
+/// Runs the resident daemon: builds the index, opens the hidden panel, and
+/// toggles it on SIGUSR1.
+fn run_daemon() -> u8
+    needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, quick.X11 }
+    fails { std.sys.IoError }
+{
     let watcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
     let fd = std.sys.Signals.poll_fd(watcher)
     let state = State {}
@@ -91,6 +199,9 @@ fn run_daemon() -> u8 needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, qui
         std.sys.Stdio.eprintln("quick: signal watcher exposes no pollable fd")
         return 1u8
     }
+
+    state.items = quick.apps.scan()
+    std.sys.Stdio.eprintln("quick: indexed ${state.items.len()} applications")
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -116,6 +227,14 @@ fn run_daemon() -> u8 needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, qui
             present_ticks = 0u8
         }
 
+        if state.launch {
+            state.launch = false
+            activate(state)
+            state.visible = false
+            state.query = ""
+            refresh(mut state)
+        }
+
         // The runner returns after each batch, including the one the signal fd
         // woke. Drain every pending signal and toggle once per signal, so two
         // fast presses open and then close rather than collapsing into one.
@@ -124,11 +243,39 @@ fn run_daemon() -> u8 needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, qui
             let got = std.sys.Signals.try_recv(watcher) ?? std.Option<std.sys.Signal>.None
             if got is .None { break }
             state.visible = !state.visible
-            state.wakes += 1u64
+            if state.visible {
+                state.query = ""
+                refresh(mut state)
+            }
         }
     }
     std.sys.SignalWatcher.close(move watcher)?
     0u8
+}
+
+/// Sends SIGUSR1 to a running daemon. Returns false when none is running.
+fn toggle() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let pid = read_pid()
+    if pid == 0u64 { return false }
+    try { std.sys.Process.kill(pid, std.os.SIGUSR1)? } catch { std.os.Errno { .. } => return false }
+    true
+}
+
+priv fn pid_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !dir.is_empty() { return "${dir}/quick.pid" }
+    "/tmp/quick-${std.sys.Env.var("USER") ?? "x"}.pid"
+}
+
+priv fn read_pid() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(pid_path()) ?? ""
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+priv fn write_pid() needs { std.sys.Env, std.sys.Fs } {
+    let _ = try { std.sys.write_text(pid_path(), "${std.sys.Process.pid()}\n")? } catch {
+        std.sys.IoError { .. } => ()
+    }
 }
 
 pub fn main() -> u8 {
@@ -137,24 +284,67 @@ pub fn main() -> u8 {
         let cmd = if args.len() > 0u64 { args[0] } else { "daemon" }
         match cmd {
             "daemon" => provide { ui.WindowHost, std.sys.Signals.Live, quick.X11 } {
+                write_pid()
                 try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
             }
+            "toggle" => if toggle() { 0u8 } else {
+                let _ = try { std.sys.Stdio.eprintln("quick: no daemon running") }
+                1u8
+            }
+            "install" => {
+                let exe = provide { std.os.Libc } { try { std.os.self_path()? } catch { std.os.Errno { .. } => "" } }
+                if exe.is_empty() { return 1u8 }
+                if quick.install.install(exe) { 0u8 } else { 1u8 }
+            }
+            "uninstall" => if quick.install.uninstall() { 0u8 } else { 1u8 }
             _ => {
-                let _ = try std.sys.Stdio.write_out("usage: quick daemon\n")
+                let _ = try { std.sys.Stdio.write_out("usage: quick daemon|toggle|install|uninstall\n") }
                 2u8
             }
         }
     }
 }
 
-test "a fresh panel starts hidden" {
-    let s = State {}
-    assert !s.visible && s.wakes == 0u64
+test "escape clears a query before it hides the panel" {
+    let s = State { visible: true, query: "fire" }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Dismiss, mut cmds)
+    assert s.query.is_empty() && s.visible
+    update(mut s, .Dismiss, mut cmds)
+    assert !s.visible
 }
 
-test "hide clears visibility" {
-    let s = State { visible: true }
+test "selection moves without running off either end" {
+    let s = State {}
+    s.rows.push(quick.panel.Row { title: "a", subtitle: "", kind: .App })
+    s.rows.push(quick.panel.Row { title: "b", subtitle: "", kind: .App })
     let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Hide, mut cmds)
-    assert !s.visible
+    update(mut s, .Prev, mut cmds)
+    assert s.selected == 0u64
+    update(mut s, .Next, mut cmds)
+    assert s.selected == 1u64
+    update(mut s, .Next, mut cmds)
+    assert s.selected == 1u64
+}
+
+test "an expression is pinned above the web fallback" {
+    let s = State { query: "2+2" }
+    refresh(mut s)
+    assert s.rows.len() >= 2u64
+    assert s.rows[0].kind is .Calc
+    assert s.rows[0].title == "4"
+    assert s.rows[s.rows.len() - 1u64].kind is .Web
+}
+
+test "an empty query shows nothing at all" {
+    let s = State { query: "   " }
+    refresh(mut s)
+    assert s.rows.len() == 0u64
+}
+
+test "activating does nothing when there is no selection" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Activate, mut cmds)
+    assert !s.launch
 }
