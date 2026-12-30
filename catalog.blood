@@ -55,6 +55,11 @@ pub struct Item {
     pub mask: u64
     /// Launch under a terminal emulator.
     pub terminal: bool = false
+    /// Within-tier bonus. Used to float the folders people actually keep
+    /// things in — Downloads, Pictures, Documents — above the rest of the home
+    /// directory. Deliberately small: it reorders items *inside* a match tier
+    /// and can never promote a weaker match over a stronger one.
+    pub boost: i64 = 0i64
 }
 
 /// Builds an item, precomputing everything the per-keystroke path needs so
@@ -89,7 +94,11 @@ pub fn initials_of(lowered: str) -> str {
         if is_break {
             at_break = true
         } else {
-            if at_break { out.push(lowered[i..i + 1u64].clone()) }
+            // Only ASCII contributes an initial. Slicing a single byte out of a
+            // multi-byte character traps on a UTF-8 boundary, and an acronym
+            // the user can type is ASCII by definition, so a non-ASCII word
+            // simply contributes nothing rather than crashing the index.
+            if at_break && c < 128u8 { out.push(lowered[i..i + 1u64].clone()) }
             at_break = false
         }
         i += 1u64
@@ -157,6 +166,17 @@ test "initials come from word starts, including hyphens and dots" {
     assert initials_of("") == ""
     // Runs of separators must not emit empty words.
     assert initials_of("a  b") == "ab"
+}
+
+test "a non-ascii name does not trap on a utf8 boundary" {
+    // Regression: slicing one byte at a time trapped on the first multi-byte
+    // filename in the home directory and took the whole daemon down.
+    assert initials_of("café münchen") == "cm"
+    assert initials_of("日本語") == ""
+    assert initials_of("ü-test") == "t"
+    let it = Item.new(.File, "Résumé final.pdf", "/home/x/Résumé final.pdf", "/home/x/r.pdf", "")
+    assert it.name.contains("final")
+    assert it.initials.len() > 0u64
 }
 
 test "an item precomputes its initials" {

@@ -25,9 +25,9 @@ pub fn should_skip(name: str, is_dir: bool) -> bool {
     is_dir && is_excluded_dir(name)
 }
 
-/// Walks `root` depth-first over an explicit stack of directories — a 200-deep
-/// source tree must not cost 200 native frames — indexing files and folders
-/// alike: the folder itself is as findable as what is in it.
+/// Walks `root` breadth-first over an explicit queue of directories — a
+/// 200-deep source tree must not cost 200 native frames — indexing files and
+/// folders alike: the folder itself is as findable as what is in it.
 ///
 /// Symlinks are neither indexed nor followed, which is also what bounds cycles:
 /// without link traversal the tree is a tree.
@@ -41,12 +41,69 @@ pub fn should_skip(name: str, is_dir: bool) -> bool {
 /// Add a depth cap or a deadline only if a real `$HOME` ever hangs the daemon.
 pub fn scan(root: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<quick.catalog.Item> = []
-    if max_items == 0u64 { return out }
+    let none: Vec<str> = []
+    walk(mut out, root, max_items, 0i64, none.view_of())
+    out
+}
 
-    let stack: Vec<str> = []
-    stack.push(root.clone())
-    while stack.len() > 0u64 {
-        let dir = stack.pop() ?? ""
+/// The folders a person's own things live in. Searched before the rest of the
+/// home directory and ranked above it, because a launcher asked for "invoice"
+/// almost always means the one in `~/Downloads`, not a fixture buried in a
+/// source tree. Alfred and Spotlight both ship a default scope like this.
+pub fn priority_names() -> Vec<str> {
+    ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"]
+}
+
+/// Within-tier bonus for anything under a priority folder. Small on purpose:
+/// 60 lifts a file (kind weight 30) above an ordinary file but still leaves it
+/// below an application (100), so apps keep winning ties.
+pub const PRIORITY_BOOST: i64 = 60i64
+
+/// Indexes `home` in two passes: the priority folders first and boosted, then
+/// everything else. Two passes rather than one walk plus a post-hoc boost so
+/// that when `max_items` runs out, it runs out on the *less* useful tree.
+pub fn scan_home(home: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<quick.catalog.Item> = []
+    if max_items == 0u64 { return out }
+    let names = priority_names()
+    let none: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < names.len() {
+        walk(mut out, std.path.join(home, names[i]), max_items, PRIORITY_BOOST, none.view_of())
+        i += 1u64
+    }
+    // The second pass skips the priority folders at the top level so their
+    // contents are not indexed twice.
+    walk(mut out, home, max_items, 0i64, names.view_of())
+    out
+}
+
+/// Breadth-first walk appending into `out`. `skip_top` names are ignored
+/// directly under `root` only, which is how the second pass avoids redoing the
+/// priority folders without paying for a seen-set over every path.
+///
+/// Breadth-first, not depth-first. The cap will be hit on a real home
+/// directory, so what matters is *which* paths survive it: with a queue the
+/// index fills shallow-first, so `~/project/file.txt` is in before anything ten
+/// levels down a dependency tree. Depth-first spends the whole budget inside
+/// whichever top-level folder it happens to enter first and leaves the rest of
+/// the home directory completely unindexed.
+priv fn walk(
+    mut out: Vec<quick.catalog.Item>,
+    root: str,
+    max_items: u64,
+    boost: i64,
+    skip_top: [str],
+) needs { std.sys.Fs } {
+    if max_items == 0u64 || out.len() >= max_items { return }
+    let queue: Vec<str> = []
+    queue.push(root.clone())
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let dir = queue[head].clone()
+        head += 1u64
+        let at_root = dir == root
         let entries = std.sys.Fs.list(dir) ?? []
         let i: u64 = 0u64
         while i < entries.len() {
@@ -56,18 +113,39 @@ pub fn scan(root: str, max_items: u64) -> Vec<quick.catalog.Item> needs { std.sy
             if kind is .Symlink { continue }
             let is_dir = kind is .Dir
             if should_skip(name, is_dir) { continue }
+            if at_root && is_dir && contains_name(skip_top, name) { continue }
 
             let path = std.path.join(dir, name)
             let k: quick.catalog.Kind = if is_dir { .Folder } else { .File }
             // No extra match text: folding the full path into the haystack would
             // set nearly every bit of the presence mask for deep entries, which
             // is exactly the cheap rejection ranking depends on.
-            out.push(quick.catalog.Item.new(k, move name, path.clone(), path.clone(), ""))
-            if out.len() >= max_items { return out }
-            if is_dir { stack.push(move path) }
+            let item = quick.catalog.Item.new(k, move name, path.clone(), path.clone(), "")
+            item.boost = boost
+            out.push(move item)
+            if out.len() >= max_items { return }
+            if is_dir { queue.push(move path) }
         }
     }
-    out
+}
+
+priv fn contains_name(names: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Position of the item whose action is `path`, or `std.u64.MAX`.
+priv fn index_of_path(items: [quick.catalog.Item], path: str) -> u64 {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].action == path { return i }
+        i += 1u64
+    }
+    std.u64.MAX
 }
 
 /// Position of the item titled `title`, or `std.u64.MAX`.
@@ -148,6 +226,70 @@ test "excluded directories are pruned whole, with their contents" {
         // nothing below a pruned directory is reachable.
         assert items.len() == 1u64
         assert items[0].title == "keep.txt"
+    }
+}
+
+test "priority folders are indexed first and carry the boost" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/Downloads")?
+        std.sys.Fs.make_dir_all("/h/code/src")?
+        std.sys.write_text("/h/Downloads/invoice.pdf", "x")?
+        std.sys.write_text("/h/code/src/invoice.pdf", "x")?
+        let items = scan_home("/h", 1000u64)?
+
+        let dl = index_of_path(items.view_of(), "/h/Downloads/invoice.pdf")
+        let code = index_of_path(items.view_of(), "/h/code/src/invoice.pdf")
+        assert dl != std.u64.MAX && code != std.u64.MAX
+        // The Downloads copy is indexed first and outranks the buried one.
+        assert dl < code
+        assert items[dl].boost == PRIORITY_BOOST
+        assert items[code].boost == 0i64
+    }
+}
+
+test "a priority folder is not indexed twice" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/Downloads")?
+        std.sys.write_text("/h/Downloads/a.txt", "x")?
+        let items = scan_home("/h", 1000u64)?
+        let hits: u64 = 0u64
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i].action == "/h/Downloads/a.txt" { hits += 1u64 }
+            i += 1u64
+        }
+        assert hits == 1u64
+    }
+}
+
+test "a boosted file outranks an unboosted one but never an app" {
+    let boosted = quick.catalog.Item.new(.File, "invoice.pdf", "", "/h/Downloads/invoice.pdf", "")
+    boosted.boost = PRIORITY_BOOST
+    let plain = quick.catalog.Item.new(.File, "invoice.pdf", "", "/h/deep/invoice.pdf", "")
+    let app = quick.catalog.Item.new(.App, "invoice.pdf", "", "x", "")
+    let m = quick.catalog.mask_of("invoice")
+    let b = quick.rank.score("invoice", m, boosted) ?? 0i64
+    let p = quick.rank.score("invoice", m, plain) ?? 0i64
+    let a = quick.rank.score("invoice", m, app) ?? 0i64
+    assert b > p
+    assert a > b
+}
+
+test "the cap drops the deepest paths, not whole top-level folders" {
+    provide { std.sys.MemFs } {
+        // Two siblings, one of them deep. A depth-first walk would spend the
+        // whole budget inside `deep` and never reach `shallow.txt`; that was a
+        // real failure on a home directory full of project trees.
+        std.sys.Fs.make_dir_all("/r/deep/a/b/c")?
+        std.sys.write_text("/r/deep/a/b/c/buried.txt", "x")?
+        std.sys.write_text("/r/deep/a/b/mid.txt", "x")?
+        std.sys.write_text("/r/shallow.txt", "x")?
+        let items = scan("/r", 3u64)?
+        assert items.len() == 3u64
+        // Both root entries are indexed before anything below them.
+        assert index_of_title(items.view_of(), "shallow.txt") != std.u64.MAX
+        assert index_of_title(items.view_of(), "deep") != std.u64.MAX
+        assert index_of_title(items.view_of(), "buried.txt") == std.u64.MAX
     }
 }
 

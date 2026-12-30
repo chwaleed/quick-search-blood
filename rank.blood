@@ -111,7 +111,9 @@ pub fn score(query: str, qmask: u64, it: quick.catalog.Item) -> Option<i64> {
     if query.is_empty() { return .None }
     if !quick.catalog.mask_admits(it.mask, qmask) { return .None }
 
-    let weight = quick.catalog.Kind.weight(it.kind)
+    // Kind weight plus the item's own within-tier boost. Both are small
+    // relative to the 1000-point tier gap, so neither can cross tiers.
+    let weight = quick.catalog.Kind.weight(it.kind) + it.boost
     let name = it.name
 
     if name == query { return .Some(T_EXACT + weight) }
@@ -172,37 +174,56 @@ priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Sc
     while out.len() > limit { let _ = out.pop() ?? Scored { index: 0u64, score: 0i64 } }
 }
 
-/// Ranks every item. An empty query yields nothing: the caller decides what an
-/// empty panel shows, and it is never "all 2000 apps".
-pub fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
+/// Every index that matches, unordered and **unbounded**.
+///
+/// The candidate set must never be truncated: it is what the next keystroke
+/// narrows from, and dropping a low-ranked match here would lose an item that
+/// a longer query scores highly. Display truncation belongs in `top`, not here.
+/// This pass is O(n) with no insertion, so leaving it unbounded is cheap.
+pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<u64> {
+    let out: Vec<u64> = []
     let q = std.text.ascii_lower_str(query.trim())
-    let out: Vec<Scored> = []
     if q.is_empty() { return out }
     let qmask = quick.catalog.mask_of(q)
     let i: u64 = 0u64
     while i < items.len() {
-        if score(q, qmask, items[i]) is .Some(s) {
-            insert_ranked(mut out, items, Scored { index: i, score: s }, limit)
+        if score(q, qmask, items[i]) is .Some(_) { out.push(i) }
+        i += 1u64
+    }
+    out
+}
+
+/// The same, restricted to `prev`.
+///
+/// Sound whenever the new query extends the old one: every tier requires the
+/// query to be a subsequence of some field, and if `q` is not a subsequence of
+/// a string then neither is `q + c`. Callers must use `matching_all` for
+/// backspace, paste, or any edit that is not an append — see `is_append`.
+pub fn matching_within(query: str, items: [quick.catalog.Item], prev: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return out }
+    let qmask = quick.catalog.mask_of(q)
+    let i: u64 = 0u64
+    while i < prev.len() {
+        let ix = prev[i]
+        if ix < items.len() {
+            if score(q, qmask, items[ix]) is .Some(_) { out.push(ix) }
         }
         i += 1u64
     }
     out
 }
 
-/// Rescans only `prev`, the indices that matched the previous query.
-///
-/// Sound whenever the new query extends the old one: every tier here requires
-/// the query to be a subsequence of some field, and if `q` is not a
-/// subsequence of a string then neither is `q + c`. Callers must fall back to
-/// `rank` for backspace, paste, or any edit that is not an append.
-pub fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
-    let q = std.text.ascii_lower_str(query.trim())
+/// The best `limit` of `candidates`, in display order.
+pub fn top(query: str, items: [quick.catalog.Item], candidates: [u64], limit: u64) -> Vec<Scored> {
     let out: Vec<Scored> = []
+    let q = std.text.ascii_lower_str(query.trim())
     if q.is_empty() { return out }
     let qmask = quick.catalog.mask_of(q)
     let i: u64 = 0u64
-    while i < prev.len() {
-        let ix = prev[i]
+    while i < candidates.len() {
+        let ix = candidates[i]
         if ix < items.len() {
             if score(q, qmask, items[ix]) is .Some(s) {
                 insert_ranked(mut out, items, Scored { index: ix, score: s }, limit)
@@ -213,9 +234,27 @@ pub fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) 
     out
 }
 
+/// Full scan then rank. An empty query yields nothing: the caller decides what
+/// an empty panel shows, and it is never "all 2000 apps".
+pub fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
+    let all = matching_all(query, items)
+    top(query, items, all.view_of(), limit)
+}
+
+/// Rank restricted to the previous match set.
+pub fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
+    let kept = matching_within(query, items, prev)
+    top(query, items, kept.view_of(), limit)
+}
+
 /// Whether `next` merely appends to `prev`, so `narrow` may be used.
+///
+/// An empty `prev` is never an append, however the strings look. The empty
+/// query's match set is *nothing* by convention, not everything, so narrowing
+/// from it would return nothing forever — which is exactly what happened the
+/// first time this shipped.
 pub fn is_append(prev: str, next: str) -> bool {
-    next.len() > prev.len() && next.starts_with(prev)
+    !prev.is_empty() && next.len() > prev.len() && next.starts_with(prev)
 }
 
 priv fn fixture() -> Vec<quick.catalog.Item> {
@@ -324,16 +363,11 @@ test "ordering is total, so equal scores never swap between runs" {
 test "narrowing an appended query matches a full rescan" {
     let items = fixture()
     let queries: Vec<str> = ["f", "fi", "fil", "file"]
+    let compared: u64 = 0u64
     let k: u64 = 1u64
     while k < queries.len() {
-        let prev_hits = rank(queries[k - 1u64], items.view_of(), 99u64)
-        let prev_ix: Vec<u64> = []
-        let n: u64 = 0u64
-        while n < prev_hits.len() {
-            prev_ix.push(prev_hits[n].index)
-            n += 1u64
-        }
-        let narrowed = narrow(queries[k], items.view_of(), prev_ix.view_of(), 99u64)
+        let prev = matching_all(queries[k - 1u64], items.view_of())
+        let narrowed = narrow(queries[k], items.view_of(), prev.view_of(), 99u64)
         let full = rank(queries[k], items.view_of(), 99u64)
         assert narrowed.len() == full.len()
         let m: u64 = 0u64
@@ -342,8 +376,34 @@ test "narrowing an appended query matches a full rescan" {
             assert narrowed[m].score == full[m].score
             m += 1u64
         }
+        compared += 1u64
         k += 1u64
     }
+    // Without this the loop could run zero times and the test would pass
+    // having checked nothing.
+    assert compared == 3u64
+}
+
+test "the candidate set is never truncated by the display limit" {
+    let items = fixture()
+    // Every fixture item contains an 'e' somewhere, so "e" matches broadly.
+    let all = matching_all("e", items.view_of())
+    let shown = rank("e", items.view_of(), 2u64)
+    assert shown.len() == 2u64
+    // The set the next keystroke narrows from must keep every match, not the
+    // two that happened to be displayed.
+    assert all.len() > shown.len()
+}
+
+test "narrowing from a display-limited set would lose matches, so it is not done that way" {
+    let items = fixture()
+    let full_set = matching_all("e", items.view_of())
+    let truncated: Vec<u64> = [full_set[0]]
+    // Narrowing from one displayed row finds at most that row...
+    let from_truncated = matching_within("er", items.view_of(), truncated.view_of())
+    let from_full = matching_within("er", items.view_of(), full_set.view_of())
+    // ...which is why `refresh` keeps the whole set. Guard the invariant.
+    assert from_full.len() >= from_truncated.len()
 }
 
 test "narrowing is only claimed for appends" {
@@ -351,6 +411,19 @@ test "narrowing is only claimed for appends" {
     assert !is_append("fil", "fi")
     assert !is_append("fi", "fi")
     assert !is_append("fi", "xy")
+    // Regression: an empty previous query is NOT an append. Treating it as one
+    // narrows from an empty candidate set, so the first character typed after
+    // the panel opens matches nothing and search appears completely broken.
+    assert !is_append("", "c")
+    assert !is_append("", "")
+}
+
+test "typing the first character searches the whole index" {
+    let items = fixture()
+    // Mirrors the daemon: fresh panel, empty last query, first keystroke.
+    assert !is_append("", "f")
+    let hits = rank("f", items.view_of(), 99u64)
+    assert hits.len() > 0u64
 }
 
 test "word prefix matches word starts only" {

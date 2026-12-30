@@ -93,7 +93,7 @@ priv fn percent_encode(s: str) -> str {
 
 /// The search URL for the last-resort web row.
 pub fn web_url(query: str) -> str {
-    "https://duckduckgo.com/?q=${percent_encode(query)}"
+    "https://www.google.com/search?q=${percent_encode(query)}"
 }
 
 /// Terminal emulators to try for `Terminal=true` entries, most preferred
@@ -148,7 +148,7 @@ pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
 /// Spawns `argv` in its own session with no stdio, then disowns it: a new
 /// session plus `detach` is what makes a launched app survive the daemon
 /// exiting. An empty argv is a no-op, not an error.
-priv fn spawn_detached(argv: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn spawn_detached(argv: [str], cwd: str) needs { std.sys.Process } fails { std.sys.IoError } {
     if argv.len() == 0u64 { return }
     let cmd = std.sys.command(argv[0])
     let i: u64 = 1u64
@@ -156,6 +156,10 @@ priv fn spawn_detached(argv: [str]) needs { std.sys.Process } fails { std.sys.Io
         cmd.args.push(argv[i].clone())
         i += 1u64
     }
+    // Launched things start in the user's home, not wherever the daemon
+    // happened to be started from. A terminal opened from a launcher should
+    // land in $HOME the way one opened from the desktop does.
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
     // Null stdio: the child must not hold the daemon's descriptors open, and
     // anything it prints would land in the daemon's log for no one to read.
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -181,8 +185,9 @@ priv fn spawn_detached(argv: [str]) needs { std.sys.Process } fails { std.sys.Io
 /// kills what it launched.
 pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let shell = shell_of(std.sys.Env.var("SHELL") ?? "")
+    let home = std.sys.Env.var("HOME") ?? ""
     if !it.terminal || (it.kind != .App && it.kind != .Setting) {
-        spawn_detached(plan(it, "", shell).view_of())?
+        spawn_detached(plan(it, "", shell).view_of(), home)?
         return
     }
     // Walk the candidates until one spawns. Only the last one's failure is
@@ -192,10 +197,10 @@ pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fai
     while i < cands.len() {
         let argv = plan(it, cands[i], shell)
         if i + 1u64 == cands.len() {
-            spawn_detached(argv.view_of())?
+            spawn_detached(argv.view_of(), home.clone())?
             return
         }
-        let attempt = try spawn_detached(argv.view_of())
+        let attempt = try spawn_detached(argv.view_of(), home.clone())
         if attempt.is_ok() { return }
         i += 1u64
     }
@@ -268,23 +273,23 @@ test "quotes can produce an empty argument" {
 }
 
 test "the search URL percent-encodes everything outside the unreserved set" {
-    assert web_url("hello world") == "https://duckduckgo.com/?q=hello%20world"
-    assert web_url("a&b") == "https://duckduckgo.com/?q=a%26b"
-    assert web_url("a/b") == "https://duckduckgo.com/?q=a%2Fb"
-    assert web_url("a?b") == "https://duckduckgo.com/?q=a%3Fb"
-    assert web_url("a#b") == "https://duckduckgo.com/?q=a%23b"
-    assert web_url("a+b") == "https://duckduckgo.com/?q=a%2Bb"
+    assert web_url("hello world") == "https://www.google.com/search?q=hello%20world"
+    assert web_url("a&b") == "https://www.google.com/search?q=a%26b"
+    assert web_url("a/b") == "https://www.google.com/search?q=a%2Fb"
+    assert web_url("a?b") == "https://www.google.com/search?q=a%3Fb"
+    assert web_url("a#b") == "https://www.google.com/search?q=a%23b"
+    assert web_url("a+b") == "https://www.google.com/search?q=a%2Bb"
 }
 
 test "the unreserved set survives encoding" {
-    assert web_url("aZ9-_.~") == "https://duckduckgo.com/?q=aZ9-_.~"
-    assert web_url("") == "https://duckduckgo.com/?q="
+    assert web_url("aZ9-_.~") == "https://www.google.com/search?q=aZ9-_.~"
+    assert web_url("") == "https://www.google.com/search?q="
 }
 
 test "a multi-byte character encodes byte by byte" {
     // U+00E9 is C3 A9; U+4E2D is E4 B8 AD.
-    assert web_url("é") == "https://duckduckgo.com/?q=%C3%A9"
-    assert web_url("中") == "https://duckduckgo.com/?q=%E4%B8%AD"
+    assert web_url("é") == "https://www.google.com/search?q=%C3%A9"
+    assert web_url("中") == "https://www.google.com/search?q=%E4%B8%AD"
 }
 
 test "an app plans its parsed Exec" {
@@ -333,7 +338,7 @@ test "a web search opens the encoded URL" {
     let p = plan(it, "xterm", "/bin/sh")
     assert p.len() == 2u64
     assert p[0] == "xdg-open"
-    assert p[1] == "https://duckduckgo.com/?q=blood%20lang"
+    assert p[1] == "https://www.google.com/search?q=blood%20lang"
 }
 
 test "a calculator result spawns nothing" {

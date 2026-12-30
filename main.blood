@@ -47,7 +47,18 @@ struct State {
     /// Set by `update`, acted on by the daemon loop, which owns the services
     /// that can actually spawn a process.
     launch: bool = false
+    /// The query `last_hits` was computed for, so an appended keystroke can
+    /// narrow instead of rescanning the whole index.
+    last_query: str = ""
+    /// Item indices that matched `last_query`, in rank order.
+    last_hits: Vec<u64> = []
 }
+
+/// How many paths the file index holds. A real home directory overruns any
+/// cap, so `files.scan` walks breadth-first and this bounds the depth that
+/// survives rather than which folders do. At roughly 60 bytes a path this is
+/// about 18 MB, inside the budget in §8.
+const MAX_FILES: u64 = 300000u64
 
 priv const SYNTHETIC: u64 = std.u64.MAX
 
@@ -61,7 +72,13 @@ fn refresh(mut s: State) {
     s.picks = []
     s.selected = 0u64
     let q = s.query.trim()
-    if q.is_empty() { return }
+    if q.is_empty() {
+        // Drop the narrowing state with the query. Leaving it behind lets the
+        // next keystroke narrow from a stale set.
+        s.last_query = ""
+        s.last_hits = []
+        return
+    }
 
     if quick.calc.eval(q) is .Some(answer) {
         s.rows.push(quick.panel.Row {
@@ -72,7 +89,22 @@ fn refresh(mut s: State) {
         s.picks.push(SYNTHETIC)
     }
 
-    let scored = quick.rank.rank(q, s.items.view_of(), MAX_RESULTS)
+    // Appending a character can only ever shrink the match set, so rescan just
+    // the previous candidates. Backspace, paste and select-replace fall back to
+    // a full pass, which is the rare case.
+    //
+    // `candidates` is the *whole* match set, deliberately not the displayed
+    // slice: narrowing from the top 24 would drop an item that the next
+    // keystroke would have ranked first.
+    let candidates = if quick.rank.is_append(s.last_query, q) {
+        quick.rank.matching_within(q, s.items.view_of(), s.last_hits.view_of())
+    } else {
+        quick.rank.matching_all(q, s.items.view_of())
+    }
+    let scored = quick.rank.top(q, s.items.view_of(), candidates.view_of(), MAX_RESULTS)
+    s.last_query = q.clone()
+    s.last_hits = move candidates
+
     let i: u64 = 0u64
     while i < scored.len() {
         let ix = scored[i].index
@@ -132,14 +164,18 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             refresh(mut s)
         }
         .Pick { index } => {
-            s.selected = index
-            s.launch = true
+            // A click carries a row index from the frame that was on screen;
+            // clamp in case the list shrank between the paint and the click.
+            s.selected = quick.panel.clamp_selection(index, s.rows.len())
+            if s.rows.len() > 0u64 { s.launch = true }
         }
         .Next => {
             if s.selected + 1u64 < s.rows.len() { s.selected += 1u64 }
+            s.selected = quick.panel.clamp_selection(s.selected, s.rows.len())
         }
         .Prev => {
             if s.selected > 0u64 { s.selected -= 1u64 }
+            s.selected = quick.panel.clamp_selection(s.selected, s.rows.len())
         }
         .Activate => {
             if s.rows.len() > 0u64 { s.launch = true }
@@ -204,7 +240,22 @@ fn run_daemon() -> u8
     }
 
     state.items = quick.apps.scan()
-    std.sys.Stdio.eprintln("quick: indexed ${state.items.len()} applications")
+    let app_count = state.items.len()
+
+    // ponytail: the home walk runs synchronously at startup, so a very large
+    // home delays the daemon becoming usable. Acceptable because the daemon
+    // starts at login; move it to a std.tasks background scope if that stops
+    // being true.
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let files = quick.files.scan_home(home, MAX_FILES) ?? []
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            state.items.push(files[fi].clone())
+            fi += 1u64
+        }
+    }
+    std.sys.Stdio.eprintln("quick: indexed ${app_count} applications, ${state.items.len() - app_count} paths")
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -343,6 +394,23 @@ test "an empty query shows nothing at all" {
     let s = State { query: "   " }
     refresh(mut s)
     assert s.rows.len() == 0u64
+}
+
+test "typing after the query is cleared still searches everything" {
+    // Regression: refresh used to return early on an empty query without
+    // clearing the narrowing state, so the next keystroke narrowed from an
+    // empty candidate set and every search came back empty.
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Terminal", "", "gnome-terminal", ""))
+    s.query = "term"
+    refresh(mut s)
+    let found_first = s.rows.len()
+    s.query = ""
+    refresh(mut s)
+    s.query = "term"
+    refresh(mut s)
+    assert s.rows.len() == found_first
+    assert s.rows[0].title == "Terminal"
 }
 
 test "activating does nothing when there is no selection" {

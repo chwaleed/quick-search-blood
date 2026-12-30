@@ -27,14 +27,17 @@ priv fn is_field_code(c: u8) -> bool {
 
 /// Strips `Exec` field codes, collapsing the whitespace they leave behind.
 pub fn strip_field_codes(exec: str) -> str {
-    let out = ""
+    // Accumulated as bytes, not by slicing one byte at a time: an `Exec` line
+    // may hold a non-ASCII path, and a single-byte slice of a multi-byte
+    // character traps on a UTF-8 boundary.
+    let buf = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < exec.len() {
         let c = exec.byte(i)
         if c == 37u8 && i + 1u64 < exec.len() {
             let n = exec.byte(i + 1u64)
             if n == 37u8 {
-                out.push("%")
+                buf.push_byte(37u8)
                 i += 2u64
                 continue
             }
@@ -44,16 +47,16 @@ pub fn strip_field_codes(exec: str) -> str {
                 // behind so `app --flag %F --x` keeps single spacing. Only the
                 // gap the code created is collapsed, so spaces inside a quoted
                 // argument are left alone.
-                if out.len() > 0u64 && out.byte(out.len() - 1u64) == 32u8 {
+                if buf.len() > 0u64 && buf.view_of()[buf.len() - 1u64] == 32u8 {
                     while i < exec.len() && exec.byte(i) == 32u8 { i += 1u64 }
                 }
                 continue
             }
         }
-        out.push(exec[i..i + 1u64].clone())
+        buf.push_byte(c)
         i += 1u64
     }
-    out.trim()
+    (buf.to_str() ?? "").trim().clone()
 }
 
 /// Splits a `key=value` line. `.None` when there is no `=`.
@@ -362,6 +365,13 @@ test "exec field codes are stripped and %% survives" {
     assert strip_field_codes("app --flag %F --x") == "app --flag --x"
     assert strip_field_codes("echo 100%%") == "echo 100%"
     assert strip_field_codes("plain") == "plain"
+}
+
+test "a non-ascii Exec path survives field-code stripping" {
+    // Same regression as initials_of: accumulate bytes, never slice one byte
+    // out of a multi-byte character.
+    assert strip_field_codes("/opt/café/bin/app %u") == "/opt/café/bin/app"
+    assert strip_field_codes("日本 %F --x") == "日本 --x"
 }
 
 test "locale preferences narrow from specific to general" {
