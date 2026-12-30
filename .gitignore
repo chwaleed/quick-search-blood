@@ -7,3 +7,6 @@
 *.o
 *.obj
 /quick
+
+# Agent worktrees and local session state
+.claude/
