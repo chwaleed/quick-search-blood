@@ -16,6 +16,9 @@ pub extern service X11 {
     fn screen_size(mut out: [i32]) -> u64 = "quick_x11_screen_size"
     /// 1 when `wid` is the window the WM currently considers active.
     fn is_active(wid: u64) -> u64 = "quick_x11_is_active"
+    /// Clips the window to a rounded rectangle. Re-applies only on a geometry
+    /// change, so it is cheap to call every turn.
+    fn round_corners(wid: u64, radius: u64) -> u64 = "quick_x11_round"
 }
 
 /// Results kept per query. Beyond this the list is noise; the panel shows nine.
@@ -593,6 +596,9 @@ fn run_daemon() -> u8
                 present_ticks += 1u8
                 place(wid)
             }
+            // The panel grows as results arrive, so the clip has to follow the
+            // window. This is a no-op unless the geometry actually changed.
+            let _ = quick.X11.round_corners(wid, quick.panel.RADIUS.to_u64())
         } else {
             present_ticks = 0u8
         }

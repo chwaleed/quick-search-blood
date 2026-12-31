@@ -10,6 +10,11 @@ pub const WIDTH: f32 = 720.0
 pub const FIELD_H: f32 = 64.0
 pub const ROW_H: f32 = 44.0
 pub const HEADER_H: f32 = 26.0
+/// Panel corner radius. Shared because the window is clipped to the same
+/// curve: `ui` draws the rounded rect, but the area outside it is not
+/// transparent on this renderer, so X11 cuts the corner for real.
+pub const RADIUS: f32 = 16.0
+
 /// Inset of the selection lozenge from the panel edge, so its corners sit
 /// concentric inside the panel instead of colliding with it.
 pub const GUTTER: f32 = 8.0
@@ -132,7 +137,7 @@ pub fn render<Msg>(
     // prints the ratio. The numbers in the comments below are from that page.
     let shell = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.98))
-        radius: 16.0
+        radius: RADIUS
         // Elevation is declared once, as a shadow with a real offset and blur.
         // The old 1pt #3A3A3A border under no shadow read as a drawn outline
         // rather than a panel floating above the desktop.
@@ -186,6 +191,11 @@ pub fn render<Msg>(
     })
     let list_style = v.style(ui.Style { pad: ui.Insets.xy(GUTTER, 0.0) })
 
+    // The rounded fill lives on an INNER container. `ui` paints the root
+    // container full-bleed and ignores its radius — verified by rendering at
+    // radius 40 and measuring an identical square corner — so the root stays
+    // transparent and the panel body is a normal node one level down.
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
     v.col("panel", ui.Box { w: .Fill, h: .Fill, style: shell }) { mut v =>
         v.field("q", "Search", query, ui.FieldSpec {
             w: .Fill
@@ -223,6 +233,7 @@ pub fn render<Msg>(
                 i += 1u64
             }
         }
+    }
     }
 }
 

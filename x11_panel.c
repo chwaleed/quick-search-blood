@@ -20,6 +20,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
+#include <math.h>
 
 typedef struct {
     uint32_t flags;
@@ -222,5 +224,134 @@ uint64_t quick_x11_screen_size(int32_t *out, uint64_t out_len) {
     if (!scr) return 0;
     out[0] = (int32_t)scr->width_in_pixels;
     out[1] = (int32_t)scr->height_in_pixels;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Rounded corners, by clipping the window itself.
+//
+// The panel already draws a rounded rect, but the area outside it is NOT
+// transparent: this machine's wgpu surface never advertises a premultiplied
+// alpha mode, so pkg/ui falls back to an opaque clear and the cut-out corners
+// render as the dark theme colour. Measured: corner pixels #151517 against a
+// #DCD9CE wallpaper, with a clean radius-16 arc through them. The rounding was
+// real all along; only the hole was filled in.
+//
+// So the corners are cut from the window itself with the X11 SHAPE extension,
+// which the server honours regardless of what the renderer clears to.
+//
+// SHAPE is driven over raw xcb through xcb_send_request rather than linking
+// libxcb-shape, whose development headers are not installed here and which
+// would add a package just to send one request.
+
+#define SHAPE_MINOR_RECTANGLES 1
+#define SHAPE_OP_SET           0
+#define SHAPE_KIND_BOUNDING    0
+#define SHAPE_ORDER_UNSORTED   0
+
+typedef struct {
+    uint8_t  major_opcode;
+    uint8_t  minor_opcode;
+    uint16_t length;
+    uint8_t  operation;
+    uint8_t  destination_kind;
+    uint8_t  ordering;
+    uint8_t  pad0;
+    uint32_t destination_window;
+    int16_t  x_offset;
+    int16_t  y_offset;
+} ShapeRectanglesRequest;
+
+// Major opcode of the SHAPE extension, or 0 when the server lacks it.
+static uint8_t q_shape_opcode(xcb_connection_t *c) {
+    static uint8_t cached = 0;
+    static int probed = 0;
+    if (probed) return cached;
+    probed = 1;
+    xcb_query_extension_reply_t *r =
+        xcb_query_extension_reply(c, xcb_query_extension(c, 5, "SHAPE"), NULL);
+    if (r && r->present) cached = r->major_opcode;
+    free(r);
+    return cached;
+}
+
+// Clips `wid` to a rounded rectangle of `w` by `h` with corner `radius`.
+static void q_apply_round(xcb_connection_t *c, xcb_window_t w,
+                          uint32_t width, uint32_t height, uint32_t radius) {
+    uint8_t major = q_shape_opcode(c);
+    if (major == 0 || width == 0 || height == 0) return;
+    if (radius * 2 > width) radius = width / 2;
+    if (radius * 2 > height) radius = height / 2;
+
+    // One rectangle per scanline. A span-per-row region is exact for a shape
+    // this small and avoids approximating the arc with a handful of boxes,
+    // which is what makes cheap rounded windows look chewed.
+    xcb_rectangle_t *rects = (xcb_rectangle_t *)malloc(sizeof(xcb_rectangle_t) * height);
+    if (!rects) return;
+    uint32_t n = 0;
+    for (uint32_t y = 0; y < height; y++) {
+        uint32_t inset = 0;
+        if (y < radius) {
+            double dy = (double)radius - 0.5 - (double)y;
+            double dx = (double)radius - sqrt((double)radius * radius - dy * dy);
+            inset = (uint32_t)(dx + 0.5);
+        } else if (y >= height - radius) {
+            double dy = (double)y - ((double)height - (double)radius - 0.5);
+            double dx = (double)radius - sqrt((double)radius * radius - dy * dy);
+            inset = (uint32_t)(dx + 0.5);
+        }
+        if (inset * 2 >= width) continue;
+        rects[n].x = (int16_t)inset;
+        rects[n].y = (int16_t)y;
+        rects[n].width = (uint16_t)(width - inset * 2);
+        rects[n].height = 1;
+        n++;
+    }
+
+    ShapeRectanglesRequest req;
+    memset(&req, 0, sizeof(req));
+    req.minor_opcode = SHAPE_MINOR_RECTANGLES;
+    req.operation = SHAPE_OP_SET;
+    req.destination_kind = SHAPE_KIND_BOUNDING;
+    req.ordering = SHAPE_ORDER_UNSORTED;
+    req.destination_window = (uint32_t)w;
+
+    // `ext` NULL means `opcode` is used as the major opcode verbatim and byte 1
+    // is left exactly as set above, which is how a dynamically-resolved
+    // extension request is issued without its generated bindings.
+    static const xcb_protocol_request_t proto = {
+        .count = 2, .ext = NULL, .opcode = 0, .isvoid = 1
+    };
+    xcb_protocol_request_t pr = proto;
+    pr.opcode = major;
+
+    struct iovec parts[6];
+    parts[2].iov_base = (char *)&req;
+    parts[2].iov_len = sizeof(req);
+    parts[3].iov_base = (char *)rects;
+    parts[3].iov_len = sizeof(xcb_rectangle_t) * n;
+    xcb_send_request(c, 0, parts + 2, &pr);
+    xcb_flush(c);
+    free(rects);
+}
+
+// Re-clips the panel whenever its geometry changed. Cheap to call every turn:
+// one GetGeometry round trip, and the shape request only goes out on a change.
+uint64_t quick_x11_round(uint64_t wid, uint64_t radius) {
+    xcb_connection_t *c = q_conn();
+    if (!c || wid == 0) return 0;
+    xcb_window_t w = (xcb_window_t)wid;
+    xcb_get_geometry_reply_t *g =
+        xcb_get_geometry_reply(c, xcb_get_geometry(c, w), NULL);
+    if (!g) return 0;
+
+    static uint32_t last_w = 0, last_h = 0;
+    static uint64_t last_win = 0;
+    uint32_t gw = g->width, gh = g->height;
+    free(g);
+    if (gw == last_w && gh == last_h && wid == last_win) return 1;
+    last_w = gw; last_h = gh; last_win = wid;
+
+    q_apply_round(c, w, gw, gh, (uint32_t)radius);
     return 1;
 }
