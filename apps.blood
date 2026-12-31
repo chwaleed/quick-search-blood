@@ -101,18 +101,41 @@ pub fn category_listed(list: str, want: str) -> bool {
 }
 
 /// Whether any of `desktops` appears in the `;`-separated `list`.
+///
+/// Empty fields never match, on either side. The spec mandates a trailing `;`,
+/// so the last field of `NotShowIn=KDE;` is empty — and an unset or
+/// trailing-colon `$XDG_CURRENT_DESKTOP` splits to a list containing the empty
+/// string. Without this guard those two empties compared equal, which inverted
+/// both keys: under a `startx` or bare-systemd session every app carrying
+/// `NotShowIn=` vanished, and every `OnlyShowIn=` app appeared. Every existing
+/// fixture passes a non-empty desktop list, which is why it hid.
 priv fn lists_any(list: str, desktops: [str]) -> bool {
+    let parts = list.split(";")
     let i: u64 = 0u64
     while i < desktops.len() {
-        let parts = list.split(";")
+        let want = desktops[i].trim()
+        i += 1u64
+        if want.is_empty() { continue }
         let j: u64 = 0u64
         while j < parts.len() {
-            if std.text.eq_ignore_ascii_case(parts[j].trim(), desktops[i]) { return true }
+            let have = parts[j].trim()
             j += 1u64
+            if have.is_empty() { continue }
+            if std.text.eq_ignore_ascii_case(have, want) { return true }
         }
-        i += 1u64
     }
     false
+}
+
+/// `text` without a leading UTF-8 byte-order mark (`EF BB BF`).
+priv fn strip_bom(text: str) -> str {
+    if text.len() >= 3u64
+        && text.byte(0u64) == 239u8
+        && text.byte(1u64) == 187u8
+        && text.byte(2u64) == 191u8 {
+        return text[3u64..text.len()].clone()
+    }
+    text.clone()
 }
 
 /// Parses one `.desktop` body. `locales` is most-specific-first (`["en_US",
@@ -140,7 +163,11 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
     let no_display = false
     let hidden = false
 
-    let lines = text.lines()
+    // A UTF-8 BOM sits in front of `[Desktop Entry]` in files written by some
+    // editors. Those three bytes are part of the first line, so the group
+    // header never compared equal and the entry was dropped whole — verified on
+    // a real `.desktop` file that simply never appeared in the launcher.
+    let lines = strip_bom(text).lines()
     let li: u64 = 0u64
     while li < lines.len() {
         let line = lines[li].trim()
@@ -212,6 +239,65 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
     let item = quick.catalog.Item.new(item_kind, move title, move subtitle, move command, extra)
     item.terminal = terminal
     .Some(quick.apps.Parsed { item, try_exec })
+}
+
+/// A `gdbus call` command line, which is how the session gets driven without
+/// quick becoming a D-Bus client: there is no dbus package, and `gdbus` ships
+/// with GLib, so it is present wherever GNOME is.
+///
+/// The object path and the interface both follow from `dest` for every service
+/// used here — `org.freedesktop.login1` is served at `/org/freedesktop/login1`,
+/// and its methods are `org.freedesktop.login1.Manager.*` — so `call` is just
+/// the member and its arguments (`"Manager.Suspend false"`).
+priv fn gdbus(bus: str, dest: str, call: str) -> str {
+    let path = "/${dest.replace(".", "/")}"
+    "gdbus call --${bus} --dest ${dest} --object-path ${path} --method ${dest}.${call}"
+}
+
+/// Session actions: lock, suspend, log out, restart, shut down.
+///
+/// Verified live on GNOME 46/X11 here: `org.gnome.ScreenSaver.Lock` and
+/// `org.gnome.SessionManager.Logout` on the session bus, and logind on the
+/// system bus for the power actions (`CanSuspend` answers `yes`, polkit grants
+/// `allow_active`, no prompt). logind rather than gnome-session for suspend and
+/// power because logind honours inhibitors; gnome-session for logout because it
+/// is the thing that owns the session's apps.
+///
+/// The `false` argument is logind's `interactive` flag: with it true a denied
+/// polkit check pops an authentication dialog *behind* the panel.
+///
+/// CALLER BEWARE: three of these end the session. Nothing in `rank` stops a
+/// two-character query from subsequence-matching "Log Out", so they must be
+/// gated on an exact title match before they are indexed — see the slice notes.
+pub fn system_items() -> Vec<quick.catalog.Item> {
+    let out: Vec<quick.catalog.Item> = []
+    let login = "org.freedesktop.login1"
+    out.push(quick.catalog.Item.new(
+        .Setting, "Lock Screen", "Session",
+        gdbus("session", "org.gnome.ScreenSaver", "Lock"),
+        "screensaver lock",
+    ))
+    out.push(quick.catalog.Item.new(
+        .Setting, "Suspend", "Session",
+        gdbus("system", login, "Manager.Suspend false"),
+        "sleep standby",
+    ))
+    out.push(quick.catalog.Item.new(
+        .Setting, "Log Out", "Session",
+        gdbus("session", "org.gnome.SessionManager", "Logout 1"),
+        "sign out logout",
+    ))
+    out.push(quick.catalog.Item.new(
+        .Setting, "Restart", "Session",
+        gdbus("system", login, "Manager.Reboot false"),
+        "reboot",
+    ))
+    out.push(quick.catalog.Item.new(
+        .Setting, "Power Off", "Session",
+        gdbus("system", login, "Manager.PowerOff false"),
+        "shutdown halt",
+    ))
+    out
 }
 
 /// `$LANG`-derived locale preferences, most specific first.
@@ -422,6 +508,63 @@ test "OnlyShowIn and NotShowIn respect the current desktop" {
     assert parse_entry(only, locales.view_of(), kde.view_of()) is .None
     assert parse_entry(not, locales.view_of(), gnome.view_of()) is .None
     assert parse_entry(not, locales.view_of(), kde.view_of()) is .Some(_)
+}
+
+test "an unset or trailing-colon desktop list cannot invert the show keys" {
+    // `("").split(":")` is `[""]` and the spec's trailing `;` leaves an empty
+    // last field, so two empties compared equal: under a `startx` or bare
+    // systemd session every `NotShowIn=` app disappeared and every
+    // `OnlyShowIn=` app appeared.
+    let locales: Vec<str> = []
+    let unset = ("").split(":")
+    let trailing = ("GNOME:").split(":")
+    let not = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn=KDE;\n"
+    let only = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn=KDE;\n"
+    assert parse_entry(not, locales.view_of(), unset.view_of()) is .Some(_)
+    assert parse_entry(only, locales.view_of(), unset.view_of()) is .None
+    // A trailing colon adds an empty field next to a real one; the real one
+    // still decides.
+    let not_gnome = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn=GNOME;\n"
+    assert parse_entry(not_gnome, locales.view_of(), trailing.view_of()) is .None
+    assert parse_entry(not, locales.view_of(), trailing.view_of()) is .Some(_)
+}
+
+test "a UTF-8 BOM does not drop the whole entry" {
+    // The BOM's three bytes are part of the first line, so `[Desktop Entry]`
+    // never matched and the app was simply absent from the launcher.
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let body = "\u{FEFF}[Desktop Entry]\nType=Application\nName=Bom\nExec=bom\n"
+    let .Some(p) = parse_entry(body, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.title == "Bom"
+    assert p.item.action == "bom"
+}
+
+test "the session actions carry the exact argv that was verified live" {
+    let items = system_items()
+    assert items.len() == 5u64
+    assert items[0].title == "Lock Screen"
+    assert items[0].action == "gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.Lock"
+    assert items[1].title == "Suspend"
+    assert items[1].action == "gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 --method org.freedesktop.login1.Manager.Suspend false"
+    assert items[2].title == "Log Out"
+    assert items[2].action == "gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.gnome.SessionManager.Logout 1"
+    assert items[3].title == "Restart"
+    assert items[3].action == "gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 --method org.freedesktop.login1.Manager.Reboot false"
+    assert items[4].title == "Power Off"
+    assert items[4].action == "gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 --method org.freedesktop.login1.Manager.PowerOff false"
+    // They are commands, not terminal programs, and `exec.plan` treats a
+    // `.Setting` as an ordinary command line.
+    let i: u64 = 0u64
+    while i < items.len() {
+        assert items[i].kind is .Setting
+        assert !items[i].terminal
+        assert quick.exec.plan(items[i], "xterm")[0] == "gdbus"
+        i += 1u64
+    }
 }
 
 test "only the Desktop Entry group is read" {

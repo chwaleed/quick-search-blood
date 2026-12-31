@@ -21,17 +21,17 @@ priv struct P {
     /// Whether anything more interesting than a single literal was seen. A bare
     /// number is not an expression, so typing `2` must not outrank the apps.
     saw_op: bool = false
-    /// How many times `parse_expr` has been entered, counting up and never
+    /// How many times `parse_unary` has been entered, counting up and never
     /// down. See `MAX_NEST`.
     nest: u64 = 0u64
 }
 
-/// Ceiling on `parse_expr` entries for one query.
+/// Ceiling on `parse_unary` entries for one query.
 ///
-/// The parser is recursive descent, so each `(` costs about five stack frames.
-/// Pasting a few thousand open parens into the panel overflowed the stack and
-/// killed the daemon — a query is typed into a 720pt field by a human, so any
-/// real expression is orders of magnitude below this.
+/// The parser is recursive descent, so each nesting level costs several stack
+/// frames. Pasting a few thousand open parens into the panel overflowed the
+/// stack and killed the daemon — a query is typed into a 720pt field by a
+/// human, so any real expression is orders of magnitude below this.
 ///
 /// Counted monotonically rather than as a depth that rises and falls: there is
 /// no decrement to forget on an early return, and it bounds total parser work
@@ -77,11 +77,6 @@ priv fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
 
 // expr := term (('+' | '-') term)*
 priv fn parse_expr(mut p: P) -> f64 {
-    p.nest += 1u64
-    if p.nest > MAX_NEST {
-        p.ok = false
-        return 0.0
-    }
     let acc = parse_term(mut p)
     loop {
         p.skip_ws()
@@ -149,6 +144,22 @@ priv fn parse_power(mut p: P) -> f64 {
 }
 
 priv fn parse_unary(mut p: P) -> f64 {
+    // The nesting ceiling is checked here rather than in `parse_expr`, because
+    // `parse_unary` and `parse_power` each recurse once per *input character*
+    // while `parse_expr` is entered only per paren or function call. A pasted
+    // run of `-` (`-----…1`) or of `^` (`1^1^1^…`) therefore never touched the
+    // old counter and SIGSEGV'd the daemon — and `eval` runs on every
+    // keystroke, so one Ctrl+V was enough.
+    //
+    // This is the one choke point every nesting level passes through: a `(`
+    // reaches `parse_primary` only via `parse_unary`, and each unary sign and
+    // each `^` level enters it exactly once. Entry number MAX_NEST + 1 returns
+    // without consuming or recursing, which is what bounds the stack.
+    p.nest += 1u64
+    if p.nest > MAX_NEST {
+        p.ok = false
+        return 0.0
+    }
     p.skip_ws()
     let c = p.at()
     if c == 45u8 {
@@ -349,10 +360,36 @@ priv fn unit_of(name: str) -> Option<Unit> {
     }
 }
 
+/// Last offset of `needle` in `s`, or `std.u64.MAX`.
+priv fn find_last(s: str, needle: str) -> u64 {
+    let best = std.u64.MAX
+    let from: u64 = 0u64
+    loop {
+        let at = s.find_from(needle, from) ?? std.u64.MAX
+        if at == std.u64.MAX { break }
+        best = at
+        from = at + 1u64
+    }
+    best
+}
+
 /// Splits `<expr> <unit> to <unit>` on the last ` to ` or ` in ` separator.
+///
+/// The last one, not the first: `5 in in cm` and `5 in to cm` both carry a
+/// separator *inside* the source unit, and taking the first hit split them as
+/// `5` / `in cm`, which has no unit on the left and so answered nothing.
 priv fn split_conversion(q: str) -> Option<(str, str)> {
     let lowered = std.text.ascii_lower_str(q)
-    let at = lowered.find(" to ") ?? (lowered.find(" in ") ?? std.u64.MAX)
+    let to_at = find_last(lowered, " to ")
+    let in_at = find_last(lowered, " in ")
+    // `std.u64.MAX` means "absent", so it can never win a plain max().
+    let at = if to_at == std.u64.MAX {
+        in_at
+    } else if in_at == std.u64.MAX || to_at > in_at {
+        to_at
+    } else {
+        in_at
+    }
     if at == std.u64.MAX { return .None }
     let width: u64 = 4u64
     .Some((q[0u64..at].clone(), q[at + width..q.len()].clone()))
@@ -524,6 +561,42 @@ test "absurd nesting is refused instead of overflowing the stack" {
     deep.push("1")
     assert eval(deep) is .None
 
+    // A run of unary minus and a run of `^` recurse once per character without
+    // ever entering `parse_expr`, so they used to walk straight past the
+    // counter and SIGSEGV the daemon on one Ctrl+V.
+    let minuses = ""
+    let m: u64 = 0u64
+    while m < 5000u64 {
+        minuses.push("-")
+        m += 1u64
+    }
+    minuses.push("1")
+    assert eval(minuses) is .None
+
+    let powers = ""
+    let k: u64 = 0u64
+    while k < 900u64 {
+        powers.push("1^")
+        k += 1u64
+    }
+    powers.push("1")
+    assert eval(powers) is .None
+
     // Nesting a sane expression still works.
     assert eval("((((1+2))))") is .Some(a) && a.value == 3.0
+    // And so does a sane run of signs and powers.
+    assert eval("--5") is .Some(b) && b.value == 5.0
+    assert eval("2^2^2") is .Some(c) && c.value == 16.0
+}
+
+test "a conversion splits on the last separator, not the first" {
+    // `in` is both a separator and a unit, so the first-hit split left `5` with
+    // no unit and answered nothing for every `<n> in <unit>` query.
+    assert eval("5 in to cm") is .Some(a) && a.value > 12.69 && a.value < 12.71
+    assert eval("5 in in cm") is .Some(b) && b.value > 12.69 && b.value < 12.71
+    assert eval("2 in in mm") is .Some(c) && c.value > 50.79 && c.value < 50.81
+    // A separator-free unit is unaffected.
+    assert eval("1 km in m") is .Some(d) && d.value == 1000.0
+    // `min` ends in `in` without being one; the trailing-unit split still wins.
+    assert eval("1 min in s") is .Some(e) && e.value == 60.0
 }

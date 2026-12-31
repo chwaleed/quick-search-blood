@@ -1,10 +1,11 @@
 /// Turning an `Item` into a running process.
 ///
 /// Everything that decides *what* to run is pure: `argv_of` splits a command
-/// line, `web_url` builds a search URL, and `plan` turns an item plus the two
-/// environment choices it depends on into the exact argv. `launch` is then only
-/// the spawn, so §9 of the design is asserted as data without a display, a
-/// shell or a child process anywhere near the tests.
+/// line, `web_url` builds a search URL, `plan` turns an item plus the one
+/// environment choice it depends on into the exact argv, and `reason` turns a
+/// spawn failure into the row text. `launch` is then only the spawn, so §9 of
+/// the design is asserted as data without a display, a shell or a child process
+/// anywhere near the tests.
 namespace quick.exec
 
 /// Uppercase nibbles for percent-encoding.
@@ -70,7 +71,10 @@ pub fn argv_of(command: str) -> Vec<str> {
 /// Percent-encodes `s` per RFC 3986: everything but the unreserved set becomes
 /// `%XX`. Multi-byte characters are encoded byte by byte, which is what makes
 /// the result pure ASCII and `to_str` infallible.
-priv fn percent_encode(s: str) -> str {
+///
+/// `keep_slash` leaves `/` alone, which is what turns a path into the path part
+/// of a `file://` URI instead of one opaque segment.
+priv fn percent_encode(s: str, keep_slash: bool) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < s.len() {
@@ -80,6 +84,7 @@ priv fn percent_encode(s: str) -> str {
             || (c >= 97u8 && c <= 122u8)
             || (c >= 48u8 && c <= 57u8)
             || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+            || (keep_slash && c == 47u8)
         if unreserved {
             out.push_byte(c)
             continue
@@ -93,7 +98,57 @@ priv fn percent_encode(s: str) -> str {
 
 /// The search URL for the last-resort web row.
 pub fn web_url(query: str) -> str {
-    "https://www.google.com/search?q=${percent_encode(query)}"
+    "https://www.google.com/search?q=${percent_encode(query, false)}"
+}
+
+/// `file://` URI for an absolute path, which is the only form the
+/// `org.freedesktop.FileManager1` methods accept.
+pub fn file_uri(path: str) -> str {
+    "file://${percent_encode(path, true)}"
+}
+
+/// Argv that highlights `path` inside its folder in whatever file manager owns
+/// `org.freedesktop.FileManager1` — Nautilus, Dolphin and Thunar all implement
+/// it. `xdg-open` on the parent directory only opens the folder, leaving the
+/// user to find the file again by eye.
+///
+/// The trailing `""` is the GVariant for an empty startup id; gdbus parses its
+/// arguments as GVariant text, so the two quote characters are literal.
+pub fn reveal_argv(path: str) -> Vec<str> {
+    [
+        "gdbus", "call", "--session",
+        "--dest", "org.freedesktop.FileManager1",
+        "--object-path", "/org/freedesktop/FileManager1",
+        "--method", "org.freedesktop.FileManager1.ShowItems",
+        "['${file_uri(path)}']",
+        "\"\"",
+    ]
+}
+
+/// Argv that puts `path` on the X11 CLIPBOARD selection.
+///
+/// `xclip` forks its own selection holder, so quick never has to become a
+/// resident selection participant servicing `SelectionRequest` while hidden —
+/// which is the whole reason Ctrl+C was a known gap.
+///
+/// The `sh -c` script is a *constant*: `xclip` reads the text on stdin, and the
+/// path arrives as `$1`, never spliced into the script. A launcher that
+/// interpolated a fuzzy-matched filename into shell text is how a quoting
+/// character in a filename becomes a command.
+pub fn copy_path_argv(path: str) -> Vec<str> {
+    ["/bin/sh", "-c", "printf %s \"$1\" | xclip -selection clipboard", "quick", path.clone()]
+}
+
+/// Argv that moves `path` to the trash. `gio` is GLib's own tool, so it handles
+/// name collisions in `~/.local/share/Trash` and the cross-filesystem case that
+/// a plain rename cannot.
+///
+/// `--` first: a path beginning with `-` would otherwise be read as an option.
+///
+/// This must never be reachable from a bare Enter — it needs its own row or
+/// Shift+Delete. A fuzzy match that deletes a file is unrecoverable UI.
+pub fn trash_argv(path: str) -> Vec<str> {
+    ["gio", "trash", "--", path.clone()]
 }
 
 /// Terminal emulators to try for `Terminal=true` entries, most preferred
@@ -113,14 +168,25 @@ pub fn terminals(env_terminal: str) -> Vec<str> {
     out
 }
 
-/// `$SHELL` or the POSIX floor, which is what `.Command` runs under.
-pub fn shell_of(env_shell: str) -> str {
-    if env_shell.is_empty() { "/bin/sh" } else { env_shell.clone() }
+/// The flag that hands `term` a command plus its arguments.
+///
+/// gnome-terminal and konsole take everything after `--` as the argv to run;
+/// their `-e` takes a *single string*, so `Exec=htop -d 5` arrived as `-e htop`
+/// with `-d 5` handed to the emulator instead — and the emulator still spawned
+/// fine, so `launch` never fell through to the next candidate and the user just
+/// got a terminal running the wrong thing.
+///
+/// `xterm` is the opposite: it has no `--` separator and takes the rest of the
+/// line after `-e`. `x-terminal-emulator` is required by Debian policy to
+/// behave like `xterm` here, and an unknown `$TERMINAL` is likelier to be a
+/// small xterm-alike than either GNOME or KDE's.
+priv fn terminal_exec_flag(term: str) -> str {
+    if term.ends_with("gnome-terminal") || term.ends_with("konsole") { "--" } else { "-e" }
 }
 
-/// Argv for an item, given the terminal and shell `launch` resolved from the
-/// environment. Empty means "nothing to spawn".
-pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
+/// Argv for an item, given the terminal `launch` resolved from the environment.
+/// Empty means "nothing to spawn".
+pub fn plan(it: quick.catalog.Item, term: str) -> Vec<str> {
     match it.kind {
         // The panel copies the result to the clipboard instead.
         .Calc => []
@@ -128,8 +194,7 @@ pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
         .App | .Setting => {
             let argv = argv_of(it.action)
             if !it.terminal || argv.len() == 0u64 { return argv }
-            // `-e` is the one spelling every emulator in `terminals` accepts.
-            let wrapped: Vec<str> = [term.clone(), "-e"]
+            let wrapped: Vec<str> = [term.clone(), terminal_exec_flag(term)]
             let i: u64 = 0u64
             while i < argv.len() {
                 wrapped.push(argv[i].clone())
@@ -140,7 +205,12 @@ pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
         // `xdg-open` picks the file manager for a folder too, so both kinds
         // route through the user's own associations rather than a guess.
         .File | .Folder => ["xdg-open", it.action.clone()]
-        .Command => [shell.clone(), "-c", it.action.clone()]
+        // Split into argv, never handed to `sh -c`. The action of a `.Command`
+        // row is a string the user fuzzy-matched their way to; evaluating its
+        // metacharacters is how a typo in a launcher trashes a directory. The
+        // cost is that a pipe or a redirect is not available, which is what a
+        // terminal is for.
+        .Command => argv_of(it.action)
         .Web => ["xdg-open", web_url(it.action)]
     }
 }
@@ -181,13 +251,52 @@ priv fn spawn_detached(argv: [str], cwd: str) needs { std.sys.Process } fails { 
     }
 }
 
+/// One line naming a spawn failure the *item* caused, or empty for one it did
+/// not. This is the text of the panel's inline error row.
+///
+/// Nothing here forks, pipes an errno or waits: `std.sys.spawn_io` goes through
+/// `posix_spawnp`, which reports an exec failure to the parent *synchronously*
+/// — a missing program comes back as `IoKind.NotFound` naming it, before
+/// `spawn_io` returns. Verified on this box against `/nonexistent/binary`. So a
+/// dead `Exec=` in a `.desktop` file is already a failed `launch`; it was only
+/// ever invisible because the caller discarded it.
+///
+/// A missing or unrunnable binary is the item's fault and belongs in the row.
+/// `EMFILE`, `ENOMEM` or a timeout is the daemon's own trouble and returns
+/// empty, so the caller logs it rather than blaming the row the user picked.
+pub fn reason(kind: std.sys.IoKind, path: str) -> str {
+    match kind {
+        .NotFound | .Denied | .NotPermitted | .NotDir => "${kind.message()}: ${path}"
+        _ => ""
+    }
+}
+
+/// Spawns a bare argv — the reveal, copy-path and trash actions, which are argv
+/// rather than items. Empty return means it started; otherwise the one-line
+/// `reason` it did not. Daemon-level failures re-fail instead.
+pub fn run_argv(argv: [str], cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        spawn_detached(argv, cwd)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let text = reason(kind, path.clone())
+            if text.is_empty() { fail std.sys.io(kind, path) }
+            text
+        },
+    }
+}
+
 /// Runs the thing an item points at. Detached, so closing the daemon never
 /// kills what it launched.
+///
+/// Fails with the spawn error, which `reason` turns into the row text: a dead
+/// `Exec` closes the panel and does nothing only because the call site throws
+/// this away.
 pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let shell = shell_of(std.sys.Env.var("SHELL") ?? "")
     let home = std.sys.Env.var("HOME") ?? ""
     if !it.terminal || (it.kind != .App && it.kind != .Setting) {
-        spawn_detached(plan(it, "", shell).view_of(), home)?
+        spawn_detached(plan(it, "").view_of(), home)?
         return
     }
     // Walk the candidates until one spawns. Only the last one's failure is
@@ -195,12 +304,12 @@ pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fai
     let cands = terminals(std.sys.Env.var("TERMINAL") ?? "")
     let i: u64 = 0u64
     while i < cands.len() {
-        let argv = plan(it, cands[i], shell)
+        let argv = plan(it, cands[i])
         if i + 1u64 == cands.len() {
-            spawn_detached(argv.view_of(), home.clone())?
+            spawn_detached(argv.view_of(), home)?
             return
         }
-        let attempt = try spawn_detached(argv.view_of(), home.clone())
+        let attempt = try spawn_detached(argv.view_of(), home)
         if attempt.is_ok() { return }
         i += 1u64
     }
@@ -294,48 +403,67 @@ test "a multi-byte character encodes byte by byte" {
 
 test "an app plans its parsed Exec" {
     let it = quick.catalog.Item.new(.App, "Firefox", "Browse", "firefox --new-window", "")
-    let p = plan(it, "xterm", "/bin/bash")
+    let p = plan(it, "xterm")
     assert p.len() == 2u64
     assert p[0] == "firefox"
     assert p[1] == "--new-window"
 }
 
-test "a terminal app is wrapped in the chosen emulator" {
+test "a terminal app keeps all its arguments, per emulator" {
+    // `-e` on gnome-terminal takes one string, so `-d 5` was handed to the
+    // emulator instead of to htop — and the emulator spawned anyway, so the
+    // failure was invisible.
     let it = quick.catalog.Item.new(.App, "htop", "", "htop -d 5", "")
     it.terminal = true
-    let p = plan(it, "gnome-terminal", "/bin/bash")
-    assert p.len() == 5u64
-    assert p[0] == "gnome-terminal"
-    assert p[1] == "-e"
-    assert p[2] == "htop"
-    assert p[3] == "-d"
-    assert p[4] == "5"
+    let g = plan(it, "gnome-terminal")
+    assert g.len() == 5u64
+    assert g[0] == "gnome-terminal"
+    assert g[1] == "--"
+    assert g[2] == "htop"
+    assert g[3] == "-d"
+    assert g[4] == "5"
+    // konsole is the same; an absolute $TERMINAL still matches on basename.
+    assert plan(it, "/usr/bin/konsole")[1] == "--"
+    // xterm has no `--` separator and takes the rest of the line after `-e`.
+    let x = plan(it, "xterm")
+    assert x.len() == 5u64
+    assert x[1] == "-e"
+    assert x[4] == "5"
+    // Debian's alternative is required to behave like xterm here.
+    assert plan(it, "x-terminal-emulator")[1] == "-e"
 }
 
 test "files and folders go through xdg-open" {
-    let f = quick.catalog.Item.new(.File, "notes.md", "~/notes.md", "/home/u/notes.md", "")
-    let pf = plan(f, "xterm", "/bin/sh")
+    let f = quick.catalog.Item.new(.File, "notes.md", "", "/home/u/notes.md", "")
+    let pf = plan(f, "xterm")
     assert pf.len() == 2u64
     assert pf[0] == "xdg-open"
     assert pf[1] == "/home/u/notes.md"
-    let d = quick.catalog.Item.new(.Folder, "src", "~/src", "/home/u/my src", "")
-    let pd = plan(d, "xterm", "/bin/sh")
+    let d = quick.catalog.Item.new(.Folder, "src", "", "/home/u/my src", "")
+    let pd = plan(d, "xterm")
     // The path is an argv element, so a space in it needs no quoting.
     assert pd[1] == "/home/u/my src"
 }
 
-test "a command runs under the shell, unsplit" {
+test "a command is split into argv and never reaches a shell" {
+    // Metacharacters stay literal arguments: a launcher that evaluates them on
+    // a fuzzy-matched string is how a typo removes a directory.
     let it = quick.catalog.Item.new(.Command, "Run: git status", "", "git status | head -5", "")
-    let p = plan(it, "xterm", "/bin/zsh")
-    assert p.len() == 3u64
-    assert p[0] == "/bin/zsh"
-    assert p[1] == "-c"
-    assert p[2] == "git status | head -5"
+    let p = plan(it, "xterm")
+    assert p.len() == 5u64
+    assert p[0] == "git"
+    assert p[1] == "status"
+    assert p[2] == "|"
+    // Quoting still groups, so an argument with a space survives whole.
+    let q = quick.catalog.Item.new(.Command, "", "", "git commit -m \"two words\"", "")
+    let pq = plan(q, "xterm")
+    assert pq.len() == 4u64
+    assert pq[3] == "two words"
 }
 
 test "a web search opens the encoded URL" {
     let it = quick.catalog.Item.new(.Web, "Search the web", "", "blood lang", "")
-    let p = plan(it, "xterm", "/bin/sh")
+    let p = plan(it, "xterm")
     assert p.len() == 2u64
     assert p[0] == "xdg-open"
     assert p[1] == "https://www.google.com/search?q=blood%20lang"
@@ -343,15 +471,58 @@ test "a web search opens the encoded URL" {
 
 test "a calculator result spawns nothing" {
     let it = quick.catalog.Item.new(.Calc, "4", "2 + 2", "4", "")
-    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+    assert plan(it, "xterm").len() == 0u64
 }
 
 test "an item with an empty action plans nothing to spawn" {
     let it = quick.catalog.Item.new(.App, "Broken", "", "", "")
-    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+    assert plan(it, "xterm").len() == 0u64
     // Even when it asks for a terminal, there is no bare emulator to open.
     it.terminal = true
-    assert plan(it, "xterm", "/bin/sh").len() == 0u64
+    assert plan(it, "xterm").len() == 0u64
+}
+
+test "a spawn failure the item caused is reported, and nothing else is" {
+    // These are the kinds `posix_spawnp` returns for a dead `Exec`; they are
+    // what the panel's error row shows instead of closing silently.
+    assert reason(.NotFound, "/usr/bin/foo") == "No such file or directory: /usr/bin/foo"
+    assert reason(.Denied, "/x") == "Permission denied: /x"
+    assert reason(.NotPermitted, "/x") == "Operation not permitted: /x"
+    assert reason(.NotDir, "/x/y") == "Not a directory: /x/y"
+    // The daemon running out of descriptors is not this row's fault.
+    assert reason(.TimedOut, "/x") == ""
+    assert reason(std.sys.IoKind.Other { code: 24i32 }, "/x") == ""
+}
+
+test "reveal highlights the file instead of opening its folder" {
+    let p = reveal_argv("/home/u/my docs/a.txt")
+    assert p[0] == "gdbus"
+    assert p[8] == "org.freedesktop.FileManager1.ShowItems"
+    assert p[9] == "['file:///home/u/my%20docs/a.txt']"
+    // An empty startup id, as GVariant text.
+    assert p[10] == "\"\""
+    // Slashes stay slashes or the URI is one opaque segment.
+    assert file_uri("/a/b") == "file:///a/b"
+    assert file_uri("/a/é#1") == "file:///a/%C3%A9%231"
+}
+
+test "copy path hands the path to xclip as an argument, not as script text" {
+    let p = copy_path_argv("/home/u/$(rm -rf ~).txt")
+    assert p.len() == 5u64
+    assert p[1] == "-c"
+    // The script is a constant; the path is $1, so nothing in a filename can
+    // ever be evaluated.
+    assert p[2] == "printf %s \"$1\" | xclip -selection clipboard"
+    assert p[4] == "/home/u/$(rm -rf ~).txt"
+}
+
+test "trash goes through gio, with the path past the option terminator" {
+    let p = trash_argv("-weird name")
+    assert p.len() == 4u64
+    assert p[0] == "gio"
+    assert p[1] == "trash"
+    assert p[2] == "--"
+    assert p[3] == "-weird name"
 }
 
 test "the terminal list prefers TERMINAL and always ends at xterm" {
@@ -363,9 +534,4 @@ test "the terminal list prefers TERMINAL and always ends at xterm" {
     assert unset.len() == 4u64
     assert unset[0] == "x-terminal-emulator"
     assert unset[3] == "xterm"
-}
-
-test "the shell falls back to /bin/sh" {
-    assert shell_of("") == "/bin/sh"
-    assert shell_of("/usr/bin/fish") == "/usr/bin/fish"
 }

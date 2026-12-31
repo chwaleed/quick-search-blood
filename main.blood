@@ -29,6 +29,13 @@ enum Msg {
     Pick { index: u64 }
     Next
     Prev
+    /// Move a whole visible page at a time.
+    PageNext
+    PagePrev
+    /// Fill the query with the selected title and keep going from there.
+    Complete
+    /// Open the folder containing the selected result.
+    Reveal
     Activate
     Dismiss
     /// The window gained or lost keyboard focus.
@@ -51,6 +58,8 @@ struct State {
     /// Set by `update`, acted on by the daemon loop, which owns the services
     /// that can actually spawn a process.
     launch: bool = false
+    /// Same, for Ctrl+Enter.
+    reveal: bool = false
     /// The query `last_hits` was computed for, so an appended keystroke can
     /// narrow instead of rescanning the whole index.
     last_query: str = ""
@@ -85,6 +94,22 @@ priv const SYNTHETIC: u64 = std.u64.MAX
 
 /// How many previously-launched things an empty panel offers.
 const MAX_RECENTS: u64 = 6u64
+
+/// Builds a display row from an item.
+///
+/// A file's subtitle is its path, and `files.scan_home` deliberately leaves it
+/// empty rather than storing a second copy — at 300k entries that duplicate
+/// costs tens of megabytes. The substitution has to happen somewhere, and this
+/// is the only place rows are built, so it happens here. Without it every file
+/// and folder renders with a blank right-hand column and two `notes.md` in
+/// different directories become indistinguishable.
+priv fn row_of(it: quick.catalog.Item) -> quick.panel.Row {
+    quick.panel.Row {
+        title: it.title.clone()
+        subtitle: if it.subtitle.is_empty() { it.action.clone() } else { it.subtitle.clone() }
+        kind: it.kind
+    }
+}
 
 priv fn kind_listed(seen: [quick.catalog.Kind], k: quick.catalog.Kind) -> bool {
     let i: u64 = 0u64
@@ -148,11 +173,7 @@ fn fill_recents(mut s: State) {
     let r: u64 = 0u64
     while r < best.len() {
         let ix = best[r]
-        s.rows.push(quick.panel.Row {
-            title: s.items[ix].title.clone()
-            subtitle: s.items[ix].subtitle.clone()
-            kind: s.items[ix].kind
-        })
+        s.rows.push(row_of(s.items[ix]))
         s.picks.push(ix)
         r += 1u64
     }
@@ -226,12 +247,7 @@ fn refresh(mut s: State) {
         while j < scored.len() {
             let ix = scored[j].index
             if ix < s.items.len() && s.items[ix].kind == want {
-                let it = s.items[ix]
-                s.rows.push(quick.panel.Row {
-                    title: it.title.clone()
-                    subtitle: it.subtitle.clone()
-                    kind: it.kind
-                })
+                s.rows.push(row_of(s.items[ix]))
                 s.picks.push(ix)
             }
             j += 1u64
@@ -273,6 +289,14 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Down, ui.Mods {}, .Next)
     v.key(ui.KeyIn.Up, ui.Mods {}, .Prev)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+    // Emacs-style navigation, so the hands never leave the home row. Ctrl
+    // lowercases the scalar before it reaches here.
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Next)
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Prev)
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageNext)
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, .PagePrev)
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Complete)
+    v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, .Reveal)
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -297,6 +321,31 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Prev => {
             if s.selected > 0u64 { s.selected -= 1u64 }
             s.selected = quick.panel.clamp_selection(s.selected, s.rows.len())
+        }
+        .PageNext => {
+            s.selected = quick.panel.clamp_selection(s.selected + quick.panel.MAX_ROWS, s.rows.len())
+        }
+        .PagePrev => {
+            // Saturating, because u64 underflow would wrap to the end of the list.
+            s.selected = if s.selected > quick.panel.MAX_ROWS { s.selected - quick.panel.MAX_ROWS } else { 0u64 }
+            s.selected = quick.panel.clamp_selection(s.selected, s.rows.len())
+        }
+        .Complete => {
+            // Tab fills the query with the selected title so you can keep
+            // typing from it instead of retyping what is already on screen.
+            if s.selected < s.rows.len() {
+                let k = s.rows[s.selected].kind
+                // Completing to a calculator answer or the web row would
+                // replace the query with the panel's own output, which is
+                // never what anyone means by Tab.
+                if !(k is .Calc) && !(k is .Web) {
+                    s.query = s.rows[s.selected].title.clone()
+                    refresh(mut s)
+                }
+            }
+        }
+        .Reveal => {
+            if s.selected < s.rows.len() { s.reveal = true }
         }
         .Activate => {
             if s.rows.len() > 0u64 { s.launch = true }
@@ -344,6 +393,23 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
     if ix == SYNTHETIC || ix >= s.items.len() { return "" }
     let _ = try { quick.exec.launch(s.items[ix])? } catch { std.sys.IoError { .. } => () }
     s.items[ix].action.clone()
+}
+
+/// Opens the folder containing the selected result, the way Cmd+Enter does in
+/// Spotlight. Only a file or folder has a container; everything else is a no-op
+/// rather than a surprise.
+fn reveal(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if s.selected >= s.rows.len() { return }
+    let kind = s.rows[s.selected].kind
+    if !(kind is .File) && !(kind is .Folder) { return }
+    let ix = s.picks[s.selected]
+    if ix == SYNTHETIC || ix >= s.items.len() { return }
+    let parent = std.path.parent(s.items[ix].action) ?? ""
+    if parent.is_empty() { return }
+    let folder = quick.catalog.Item.new(.Folder, "parent", "", parent.clone(), "")
+    try { quick.exec.launch(folder)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not open ${parent}")
+    }
 }
 
 /// Centers the panel horizontally and puts its top edge at 22% of screen
@@ -431,6 +497,14 @@ fn run_daemon() -> u8
                 state.visible = false
                 state.had_focus = false
             }
+        }
+
+        if state.reveal {
+            state.reveal = false
+            reveal(state)
+            state.visible = false
+            state.query = ""
+            refresh(mut state)
         }
 
         if state.launch {
@@ -711,4 +785,74 @@ test "results group by category without disturbing rank order" {
     }
     // The overall winner still leads: a settings pane outranks a stray folder.
     assert s.rows[0].kind is .Setting
+}
+
+test "page keys move a whole page and stop at both ends" {
+    let s = State {}
+    let i: u64 = 0u64
+    while i < 30u64 {
+        s.rows.push(quick.panel.Row { title: "r${i}", subtitle: "", kind: .App })
+        s.picks.push(SYNTHETIC)
+        i += 1u64
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .PageNext, mut cmds)
+    assert s.selected == quick.panel.MAX_ROWS
+    update(mut s, .PagePrev, mut cmds)
+    assert s.selected == 0u64
+    // Paging up from the top must not wrap through u64 underflow to the end.
+    update(mut s, .PagePrev, mut cmds)
+    assert s.selected == 0u64
+    let j: u64 = 0u64
+    while j < 10u64 {
+        update(mut s, .PageNext, mut cmds)
+        j += 1u64
+    }
+    assert s.selected == 29u64
+}
+
+test "tab completes the query to the selected title" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Terminal", "", "gnome-terminal", ""))
+    s.query = "term"
+    refresh(mut s)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Complete, mut cmds)
+    assert s.query == "Terminal"
+    assert s.rows.len() > 0u64 && s.rows[0].title == "Terminal"
+}
+
+test "tab never completes to the panel's own output" {
+    let s = State { query: "2+2" }
+    refresh(mut s)
+    assert s.rows[0].kind is .Calc
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Complete, mut cmds)
+    assert s.query == "2+2"
+
+    s.selected = s.rows.len() - 1u64
+    assert s.rows[s.selected].kind is .Web
+    update(mut s, .Complete, mut cmds)
+    assert s.query == "2+2"
+}
+
+test "ctrl+enter asks to reveal the containing folder" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
+    s.rows.push(row_of(s.items[0]))
+    s.picks.push(0u64)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Reveal, mut cmds)
+    assert s.reveal
+}
+
+test "a file row falls back to its path when the index stored no subtitle" {
+    // files.scan_home leaves `subtitle` empty so the path is not stored twice
+    // at 300k entries. Without this fallback every file row rendered with a
+    // blank right-hand column and two same-named files looked identical.
+    let it = quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", "")
+    assert row_of(it).subtitle == "/home/x/notes.md"
+    // An item that does carry a subtitle keeps it.
+    let app = quick.catalog.Item.new(.App, "Firefox", "Web Browser", "firefox", "")
+    assert row_of(app).subtitle == "Web Browser"
 }

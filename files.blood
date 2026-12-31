@@ -70,7 +70,18 @@ pub fn scan_home(home: str, max_items: u64) -> Vec<quick.catalog.Item> needs { s
 
     let i: u64 = 0u64
     while i < names.len() {
-        walk(mut out, std.path.join(home, names[i]), max_items, PRIORITY_BOOST, none.view_of())
+        if out.len() >= max_items { return out }
+        let path = std.path.join(home, names[i])
+        // The folder itself, not just its contents. A priority name was only
+        // ever used as a walk *root* — which never indexes the root — and the
+        // second pass skips exactly these names, so `~/Downloads` was in no
+        // pass at all and typing "downloads" found nothing.
+        if std.sys.Fs.exists(path) ?? false {
+            let item = quick.catalog.Item.new(.Folder, names[i].clone(), "", path.clone(), "")
+            item.boost = PRIORITY_BOOST
+            out.push(move item)
+        }
+        walk(mut out, path, max_items, PRIORITY_BOOST, none.view_of())
         i += 1u64
     }
     // The second pass skips the priority folders at the top level so their
@@ -120,7 +131,12 @@ priv fn walk(
             // No extra match text: folding the full path into the haystack would
             // set nearly every bit of the presence mask for deep entries, which
             // is exactly the cheap rejection ranking depends on.
-            let item = quick.catalog.Item.new(k, move name, path.clone(), path.clone(), "")
+            //
+            // No subtitle either: it held a second copy of the same path, and
+            // two copies of a 60-80 byte path per item is what made 300k items
+            // cost 108 MiB resident instead of the ~18 MB budgeted. The renderer
+            // falls back to `action` when a File or Folder has no subtitle.
+            let item = quick.catalog.Item.new(k, move name, "", path.clone(), "")
             item.boost = boost
             out.push(move item)
             if out.len() >= max_items { return }
@@ -188,7 +204,9 @@ test "a nested file is indexed by basename, with its full path to act on" {
         let items = scan("/home/u", 100u64)
         let at = index_of_title(items.view_of(), "notes.md")
         assert at != std.u64.MAX
-        assert items[at].subtitle == "/home/u/projects/quick/notes.md"
+        // The path is stored once. Two copies of it per item is what cost
+        // 108 MiB at 300k; the renderer falls back to `action`.
+        assert items[at].subtitle.is_empty()
         assert items[at].action == "/home/u/projects/quick/notes.md"
         // The haystack is the basename alone, lowercased by `Item.new`.
         assert items[at].name == "notes.md"
@@ -247,18 +265,42 @@ test "priority folders are indexed first and carry the boost" {
     }
 }
 
-test "a priority folder is not indexed twice" {
+test "a priority folder is indexed itself, exactly once" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h/Downloads")?
+        std.sys.Fs.make_dir_all("/h/Documents")?
+        std.sys.Fs.make_dir_all("/h/code")?
         std.sys.write_text("/h/Downloads/a.txt", "x")?
         let items = scan_home("/h", 1000u64)?
-        let hits: u64 = 0u64
+
+        // A priority name was a walk root in the first pass and skipped in the
+        // second, so the folder itself was in neither and "downloads" found
+        // nothing at all.
+        let dl = index_of_path(items.view_of(), "/h/Downloads")
+        let docs = index_of_path(items.view_of(), "/h/Documents")
+        assert dl != std.u64.MAX && docs != std.u64.MAX
+        assert items[dl].title == "Downloads"
+        assert items[dl].kind == quick.catalog.Kind.Folder
+        assert items[dl].boost == PRIORITY_BOOST
+        // A folder that is not a priority name is still indexed, unboosted.
+        let code = index_of_path(items.view_of(), "/h/code")
+        assert code != std.u64.MAX && items[code].boost == 0i64
+        // Pictures, Videos and Music do not exist here, so nothing is minted
+        // for them.
+        assert index_of_path(items.view_of(), "/h/Pictures") == std.u64.MAX
+        assert index_of_title(items.view_of(), "a.txt") != std.u64.MAX
+
+        // And neither the folder nor its contents appear twice.
+        let dl_hits: u64 = 0u64
+        let file_hits: u64 = 0u64
         let i: u64 = 0u64
         while i < items.len() {
-            if items[i].action == "/h/Downloads/a.txt" { hits += 1u64 }
+            if items[i].action == "/h/Downloads" { dl_hits += 1u64 }
+            if items[i].action == "/h/Downloads/a.txt" { file_hits += 1u64 }
             i += 1u64
         }
-        assert hits == 1u64
+        assert dl_hits == 1u64
+        assert file_hits == 1u64
     }
 }
 
