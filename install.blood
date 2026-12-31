@@ -12,6 +12,10 @@ pub const CHILD_SCHEMA: str = "org.gnome.settings-daemon.plugins.media-keys.cust
 pub const KEY_PATH: str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/quick/"
 pub const BINDING: str = "<Control>space"
 
+/// Used when something already owns Ctrl+Space. Ctrl+Alt+Space is not claimed
+/// by any stock GNOME or ibus binding.
+pub const ALT_BINDING: str = "<Control><Alt>space"
+
 /// Appends `path` to a `gsettings` string-array value, leaving it untouched if
 /// already present. An empty list reads back as `@as []`, not `[]`.
 pub fn merged_list(current: str, path: str) -> str {
@@ -44,9 +48,111 @@ pub fn pruned_list(current: str, path: str) -> str {
     "[${std.text.join(kept, ", ")}]"
 }
 
+/// Single-quotes a path for `g_shell_parse_argv`, which is what GNOME runs both
+/// the keybinding `command` and an autostart `Exec=` through.
+///
+/// Unquoted, `/home/u/My Tools/quick toggle` parses as three argv entries, so
+/// the hotkey does nothing and `install` still reports success — an
+/// undiagnosable dead key. Not an injection (`g_shell_parse_argv` performs no
+/// expansion), just wrong parsing. `'` ends the quote, so it becomes `'\''`.
+pub fn shell_quote(s: str) -> str {
+    // No inner escaping, because the two consumers unescape differently and
+    // one pass cannot be right for both. The gsettings `command` value is
+    // stored verbatim and only shell-parsed; a `.desktop` `Exec` goes through
+    // g_key_file unescaping FIRST and then g_shell_parse_argv. The obvious
+    // shell escape `'\''` emits a lone backslash, `\'` is not a valid key-file
+    // escape, so g_key_file_get_string returns NULL and `Exec` reads as
+    // ABSENT — verified by handing the generated file to real GLib via
+    // `gio launch`, which answered "Desktop file didn't specify Exec field".
+    // The autostart entry would have been silently inert while `install`
+    // reported success.
+    //
+    // So `valid_exe` rejects the characters that would need escaping instead.
+    // An apostrophe in the path of the quick binary itself is not worth two
+    // escapers and a layer of indirection to support.
+    "'${s}'"
+}
+
+/// `autostart_body` emits `Exec=` as one `.desktop` line and a keybinding
+/// command cannot span lines, so a newline in `exe` would inject further
+/// `.desktop` keys. Refuse instead of writing a corrupt entry. An empty `exe`
+/// is what `main` passes when `std.os.self_path` failed.
+pub fn valid_exe(exe: str) -> bool {
+    // `'` and `\` are refused rather than escaped: see `shell_quote`. A
+    // backslash is the same failure with no apostrophe involved — `\q` in
+    // `/home/u/a\quick` is an invalid key-file escape and kills `Exec` just
+    // as dead.
+    !exe.is_empty()
+        && !exe.contains("\n")
+        && !exe.contains("\r")
+        && !exe.contains("'")
+        && !exe.contains("\\")
+}
+
+/// The key name of a chord: everything after the last `>`, trimmed of the
+/// quotes `gsettings` wraps list members in.
+priv fn key_of(chord: str) -> str {
+    // `gsettings get` prints a list as `['<Control>space', '<Super>space']`,
+    // and the caller splits on `,`, so a member still carries the brackets and
+    // quotes. Strip them or the key reads as `space]` and never matches.
+    let s = chord.replace("'", "").replace("\"", "").replace("[", "").replace("]", "").trim().clone()
+    let cut = std.u64.MAX
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 62u8 { cut = i }
+        i += 1u64
+    }
+    if cut == std.u64.MAX { return s.trim().clone() }
+    s[cut + 1u64..s.len()].trim().clone()
+}
+
+/// `<Primary>` is GTK's portable spelling of `<Control>`; a chord carrying any
+/// further modifier is a different chord and does not collide.
+priv fn chord_is_ctrl_space(chord: str) -> bool {
+    // The key is whatever follows the last `>`, compared whole. `contains`
+    // matched `<Control>BackSpace`, so an existing Ctrl+Backspace binding read
+    // as a Ctrl+Space collision and install silently fell back to a different
+    // chord.
+    if key_of(chord) != "space" { return false }
+    if !chord.contains("<control>") && !chord.contains("<primary>") { return false }
+    !chord.contains("<alt>") && !chord.contains("<shift>") && !chord.contains("<super>")
+}
+
+/// True when `value` claims plain Ctrl+Space. `value` is a raw `gsettings get`
+/// result: `@as []`, a bare string, or a `['a', 'b']` list.
+///
+/// Each list member is tested on its own — matching modifiers against the whole
+/// value made `['<Super>space', '<Control>space']` (what ibus actually writes)
+/// read as "has a Super modifier", so the real collision went unseen.
+priv fn claims_ctrl_space(value: str) -> bool {
+    let lowered = std.text.ascii_lower_str(value)
+    let chords = lowered.split(",")
+    let i: u64 = 0u64
+    while i < chords.len() {
+        if chord_is_ctrl_space(chords[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Picks the binding to install given the raw values of the keys that might
+/// already own Ctrl+Space.
+///
+/// Ctrl+Space is the stock ibus/fcitx input-source toggle. Silently taking it
+/// from a CJK user breaks IME switching with nothing on screen to explain why,
+/// which is the one install-time bug they cannot diagnose.
+pub fn choose_binding(existing: [str]) -> str {
+    let i: u64 = 0u64
+    while i < existing.len() {
+        if claims_ctrl_space(existing[i]) { return ALT_BINDING.clone() }
+        i += 1u64
+    }
+    BINDING.clone()
+}
+
 /// The autostart entry that starts the daemon at login.
 pub fn autostart_body(exe: str) -> str {
-    "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${exe} daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n"
+    "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${shell_quote(exe)} daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n"
 }
 
 pub fn autostart_path(home: str) -> str {
@@ -55,15 +161,26 @@ pub fn autostart_path(home: str) -> str {
     "${home}/.config/autostart/quick.desktop"
 }
 
-priv fn gsettings(argv: Vec<str>) -> bool needs { std.sys.Process } {
+priv fn gsettings(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    // Named in the message: a silent `false` here is why a half-applied
+    // install used to report success.
+    let shown = std.text.join(argv, " ")
     let out = try { std.sys.Process.run(std.sys.argv_command(argv))? } catch {
-        std.sys.IoError { .. } => return false
-        std.sys.Nonzero { .. } => return false
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not run: ${shown}")
+            return false
+        }
+        std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("quick: gsettings rejected: ${shown}")
+            return false
+        }
     }
     let _ = out
     true
 }
 
+/// A missing schema (no ibus installed) exits nonzero, which is expected here,
+/// so this one stays quiet and reads as "nothing bound".
 priv fn gsettings_get(argv: Vec<str>) -> str needs { std.sys.Process } {
     let out = try { std.sys.Process.run(std.sys.argv_command(argv))? } catch {
         std.sys.IoError { .. } => return ""
@@ -72,37 +189,81 @@ priv fn gsettings_get(argv: Vec<str>) -> str needs { std.sys.Process } {
     out.stdout.trim().clone()
 }
 
-/// Binds Ctrl+Space to `<exe> toggle` and writes the autostart entry.
-/// Idempotent: running it twice leaves exactly one binding.
-pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// Everything that might already own Ctrl+Space: GNOME's own input-source
+/// switch keys and the ibus trigger list.
+priv fn rival_bindings() -> Vec<str> needs { std.sys.Process } {
+    let wm = "org.gnome.desktop.wm.keybindings"
+    [
+        gsettings_get(["gsettings", "get", wm.clone(), "switch-input-source"]),
+        gsettings_get(["gsettings", "get", wm, "switch-input-source-backward"]),
+        gsettings_get(["gsettings", "get", "org.freedesktop.ibus.general.hotkey", "triggers"]),
+    ]
+}
+
+/// Binds Ctrl+Space (or Ctrl+Alt+Space, on a collision) to `<exe> toggle` and
+/// writes the autostart entry. Idempotent: running it twice leaves exactly one
+/// binding. Returns false — and says why on stderr — if any step failed.
+pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !valid_exe(exe) {
+        std.sys.Stdio.eprintln("quick: refusing to install: executable path is empty or contains a newline")
+        return false
+    }
+    let command = "${shell_quote(exe)} toggle"
+
+    let rivals = rival_bindings()
+    let binding = choose_binding(rivals.view_of())
+    if binding != BINDING {
+        std.sys.Stdio.eprintln("quick: Ctrl+Space already switches input sources; bound ${binding} instead")
+    }
+
     let current = gsettings_get(["gsettings", "get", SCHEMA, "custom-keybindings"])
     let merged = merged_list(current, KEY_PATH)
     if !gsettings(["gsettings", "set", SCHEMA, "custom-keybindings", merged]) { return false }
 
     let target = "${CHILD_SCHEMA}${KEY_PATH}"
     if !gsettings(["gsettings", "set", target.clone(), "name", "quick"]) { return false }
-    if !gsettings(["gsettings", "set", target.clone(), "command", "${exe} toggle"]) { return false }
-    if !gsettings(["gsettings", "set", target, "binding", BINDING]) { return false }
+    if !gsettings(["gsettings", "set", target.clone(), "command", command]) { return false }
+    if !gsettings(["gsettings", "set", target, "binding", binding]) { return false }
 
     let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
-        let dir = "${home}/.config/autostart"
-        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
-        let _ = try { std.sys.write_text(autostart_path(home), autostart_body(exe))? } catch {
-            std.sys.IoError { .. } => ()
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("quick: HOME is unset; the hotkey is bound but the daemon will not autostart")
+        return false
+    }
+    let dir = "${home}/.config/autostart"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not create ${dir}")
+            return false
+        }
+    }
+    let path = autostart_path(home)
+    let _ = try { std.sys.write_text(path, autostart_body(exe))? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not write ${path}")
+            return false
         }
     }
     true
 }
 
 /// Removes the keybinding and the autostart entry.
-pub fn uninstall() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn uninstall() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let current = gsettings_get(["gsettings", "get", SCHEMA, "custom-keybindings"])
     let pruned = pruned_list(current, KEY_PATH)
     let ok = gsettings(["gsettings", "set", SCHEMA, "custom-keybindings", pruned])
     let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
-        let _ = try { std.sys.Fs.remove(autostart_path(home))? } catch { std.sys.IoError { .. } => () }
+    if home.is_empty() { return ok }
+    let path = autostart_path(home)
+    // exists() first: removing a file that was never written is not a failure,
+    // and treating it as one would make a clean uninstall exit nonzero.
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there { return ok }
+    let _ = try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not remove ${path}")
+            return false
+        }
     }
     ok
 }
@@ -141,8 +302,66 @@ test "pruning the only entry yields an empty list" {
 
 test "the autostart entry launches the daemon and stays hidden" {
     let body = autostart_body("/usr/bin/quick")
-    assert body.contains("Exec=/usr/bin/quick daemon")
+    assert body.contains("Exec='/usr/bin/quick' daemon")
     assert body.contains("NoDisplay=true")
     assert body.starts_with("[Desktop Entry]")
     assert autostart_path("/home/x") == "/home/x/.config/autostart/quick.desktop"
+}
+
+test "a path with a space survives shell parsing" {
+    assert shell_quote("/home/u/My Tools/quick") == "'/home/u/My Tools/quick'"
+    let body = autostart_body("/home/u/My Tools/quick")
+    assert body.contains("Exec='/home/u/My Tools/quick' daemon")
+}
+
+test "a path needing escapes is refused, not escaped" {
+    // There is no single escaping that is right for both consumers: a
+    // `.desktop` Exec is key-file-unescaped before it is shell-parsed, so the
+    // shell's `'\''` emits a lone backslash, `\'` is not a valid key-file
+    // escape, and GLib reports Exec as ABSENT. Verified against real GLib with
+    // `gio launch`. So these paths are rejected up front instead.
+    assert !valid_exe("/home/o'neil/quick")
+    assert !valid_exe("/home/u/a\\quick")
+    assert !valid_exe("/home/u/q\nuick")
+    assert !valid_exe("")
+    // An ordinary path still installs, quoted against spaces.
+    assert valid_exe("/home/u/my apps/quick")
+    assert shell_quote("/home/u/my apps/quick") == "'/home/u/my apps/quick'"
+    assert autostart_body("/home/u/my apps/quick").contains("Exec='/home/u/my apps/quick' daemon")
+}
+
+test "a newline or empty executable path is refused outright" {
+    assert valid_exe("/usr/bin/quick")
+    assert valid_exe("/home/u/My Tools/quick")
+    assert !valid_exe("")
+    // Would have appended extra `.desktop` keys to the autostart entry.
+    assert !valid_exe("/usr/bin/quick\nExec=rm -rf /")
+    assert !valid_exe("/usr/bin/quick\r")
+}
+
+test "an input-source binding on Ctrl+Space pushes us to Ctrl+Alt+Space" {
+    assert choose_binding([]) == BINDING
+    assert choose_binding(["@as []", "@as []", "@as []"]) == BINDING
+    assert choose_binding(["['<Control>space']"]) == ALT_BINDING
+    // GTK's portable spelling of the same chord.
+    assert choose_binding(["['<Primary>space']"]) == ALT_BINDING
+    // ibus writes its triggers as a list; any member counts.
+    assert choose_binding(["@as []", "['<Super>space', '<Control>space']"]) == ALT_BINDING
+}
+
+test "a different chord on space is not a collision" {
+    assert choose_binding(["['<Super>space']"]) == BINDING
+    assert choose_binding(["['<Control><Alt>space']"]) == BINDING
+    assert choose_binding(["['<Control><Shift>space']"]) == BINDING
+    assert choose_binding(["['<Control>grave']"]) == BINDING
+}
+
+test "a chord on a different key whose name ends in space is not a collision" {
+    // Regression: the key was matched with `contains("space")`, so an existing
+    // Ctrl+Backspace binding read as a Ctrl+Space collision and install
+    // silently fell back to Ctrl+Alt+Space for no reason.
+    assert choose_binding(["['<Control>BackSpace']"]) == BINDING
+    assert choose_binding(["['<Control>space']"]) == ALT_BINDING
+    // A list where only a non-colliding member ends in "space".
+    assert choose_binding(["['<Super>BackSpace', '<Alt>space']"]) == BINDING
 }
