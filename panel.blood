@@ -10,10 +10,24 @@ pub const WIDTH: f32 = 720.0
 pub const FIELD_H: f32 = 64.0
 pub const ROW_H: f32 = 44.0
 pub const HEADER_H: f32 = 26.0
-/// Panel corner radius. Shared because the window is clipped to the same
-/// curve: `ui` draws the rounded rect, but the area outside it is not
-/// transparent on this renderer, so X11 cuts the corner for real.
+/// Panel corner radius. The WINDOW is clipped to this curve by X11; see
+/// `quick_x11_round`.
 pub const RADIUS: f32 = 16.0
+
+/// Radius the panel body is *painted* with, deliberately smaller than the cut.
+///
+/// This renderer has no alpha: the surface advertises only `Opaque`, verified
+/// by querying `wgpuSurfaceGetCapabilities` directly (alphaModeCount: 1), so
+/// everything outside the painted rect is the opaque clear colour. Painting at
+/// the same radius as the cut left a one-pixel dark fringe along the arc —
+/// the painted edge antialiasing into that clear — which read as a chewed,
+/// pixelated border. A smaller painted radius is a superset of the cut, so the
+/// body covers the boundary completely and the only visible edge is X11's,
+/// panel against desktop, with nothing dark in between.
+///
+/// It also degrades sanely: with no SHAPE extension the panel is simply a
+/// gently rounded rectangle instead of a square one.
+pub const DRAW_RADIUS: f32 = 8.0
 
 /// Inset of the selection lozenge from the panel edge, so its corners sit
 /// concentric inside the panel instead of colliding with it.
@@ -137,7 +151,7 @@ pub fn render<Msg>(
     // prints the ratio. The numbers in the comments below are from that page.
     let shell = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.98))
-        radius: RADIUS
+        radius: DRAW_RADIUS
         // Elevation is declared once, as a shadow with a real offset and blur.
         // The old 1pt #3A3A3A border under no shadow read as a drawn outline
         // rather than a panel floating above the desktop.
