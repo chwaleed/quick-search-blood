@@ -17,19 +17,31 @@ jobs:
 
       # pkg/ui compiles C that uses `#embed`, a C23 directive Clang 18 does
       # not implement, so 19 is a hard floor rather than a preference.
-      - name: Install Clang 19
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang-19 lld-19
+      # Clang 19 is a hard floor, plus the headers the native code needs:
+      # x11_panel.c includes <xcb/xcb.h> and <xcb/xcbext.h>, and pkg/ui probes
+      # for the rest with __has_include, enabling each feature only when its
+      # headers are present.
+      - name: Install Clang 19 and the X11/text headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 \
+            libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig1-dev \
+            libdbus-1-dev
 
       # `ui` hardcodes /usr/local for the renderer: -I/usr/local/include,
       # -L/usr/local/lib and an rpath. Putting it anywhere else is refused,
       # because include paths are sandboxed to a fetched package's root.
       - name: Install wgpu-native v29
         run: |
-          curl -fsSL -o wgpu.zip \
+          # Unpacked OUTSIDE the workspace: left inside it, Blood tries to
+          # hash the 53 MB static library and disables its test verdict cache.
+          curl -fsSL -o /tmp/wgpu.zip \
             https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip
-          unzip -q wgpu.zip -d wgpu
-          sudo cp -r wgpu/include/webgpu /usr/local/include/
-          sudo cp wgpu/lib/libwgpu_native.so wgpu/lib/libwgpu_native.a /usr/local/lib/
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          sudo cp -r /tmp/wgpu/include/webgpu /usr/local/include/
+          sudo cp /tmp/wgpu/lib/libwgpu_native.so /tmp/wgpu/lib/libwgpu_native.a /usr/local/lib/
 
       - name: Install Blood
         run: |
