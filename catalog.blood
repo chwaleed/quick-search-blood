@@ -46,6 +46,15 @@ pub struct Item {
     /// macOS Spotlight surfaces Stocks when you type "Calculator". A match here
     /// may never outrank a match on `name`; see `quick.rank`.
     pub extra: str
+    /// `name` with separators removed, so "Wi-Fi" becomes "wifi" and "Visual
+    /// Studio Code" becomes "visualstudiocode".
+    ///
+    /// Without it, searching "wifi" could not find the Wi-Fi settings panel at
+    /// better than a subsequence match, while any file merely *named* "Wifi"
+    /// matched as a prefix and buried it. People type names without their
+    /// punctuation, and the punctuation is not a word boundary they think
+    /// about.
+    pub squashed: str
     /// Word initials of `title`, so "Visual Studio Code" yields "vsc". An
     /// initialism has to be matched explicitly: a position-scored fuzzy matcher
     /// cancels its word-boundary bonus against gap penalties and will rank a
@@ -75,6 +84,7 @@ pub fn Item.new(kind: Kind, move title: str, move subtitle: str, move action: st
     let name = std.text.ascii_lower_str(title)
     let extra_lower = std.text.ascii_lower_str(extra)
     let initials = initials_of(name)
+    let squashed = squash(name)
     let mask = mask_of(name) | mask_of(extra_lower)
     Item {
         kind
@@ -84,8 +94,24 @@ pub fn Item.new(kind: Kind, move title: str, move subtitle: str, move action: st
         name: move name
         extra: move extra_lower
         initials: move initials
+        squashed: move squashed
         mask
     }
+}
+
+/// An already-lowercased string with `-`, `_`, `.` and spaces removed.
+///
+/// Only ASCII bytes are copied one at a time; a multi-byte character is copied
+/// whole, since slicing it per byte traps on a UTF-8 boundary.
+pub fn squash(lowered: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < lowered.len() {
+        let c = lowered.byte(i)
+        if !(c == 32u8 || c == 45u8 || c == 95u8 || c == 46u8) { out.push_byte(c) }
+        i += 1u64
+    }
+    out.to_str() ?? lowered.clone()
 }
 
 /// First letter of each word of an already-lowercased string. Words break on
@@ -189,4 +215,21 @@ test "a non-ascii name does not trap on a utf8 boundary" {
 test "an item precomputes its initials" {
     let it = Item.new(.App, "Visual Studio Code", "", "code", "")
     assert it.initials == "vsc"
+}
+
+test "squash removes the punctuation people do not type" {
+    assert squash("wi-fi") == "wifi"
+    assert squash("visual studio code") == "visualstudiocode"
+    assert squash("org.gnome.nautilus") == "orggnomenautilus"
+    assert squash("date_time") == "datetime"
+    assert squash("firefox") == "firefox"
+    assert squash("") == ""
+    // A multi-byte character survives intact rather than trapping.
+    assert squash("café münchen") == "cafémünchen"
+}
+
+test "an item squashes its name" {
+    let it = Item.new(.Setting, "Wi-Fi", "System Settings", "gnome-control-center wifi", "Wireless Hotspot")
+    assert it.name == "wi-fi"
+    assert it.squashed == "wifi"
 }

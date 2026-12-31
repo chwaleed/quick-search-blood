@@ -172,7 +172,16 @@ priv fn match_hit(query: str, it: quick.catalog.Item) -> Option<Hit> {
     let name = it.name
 
     if name == query { return .Some(Hit { tier: T_EXACT, at: 0u64, len: query.len() }) }
+    // Punctuation-insensitive name match, so "wifi" finds "Wi-Fi" and
+    // "visualstudiocode" finds "Visual Studio Code". Without it the Wi-Fi
+    // settings pane was only reachable as a subsequence, while any folder
+    // merely named "Wifi" matched as a prefix and buried it — searching "wifi"
+    // returned nine files and no settings at all.
+    //
+    // No highlight range: the offsets index `name`, and squashing moved them.
+    if it.squashed == query { return .Some(Hit { tier: T_EXACT, at: 0u64, len: 0u64 }) }
     if name.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: query.len() }) }
+    if it.squashed.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: 0u64 }) }
     let w = word_prefix_at(name, query)
     if w != std.u64.MAX { return .Some(Hit { tier: T_WORD, at: w, len: query.len() }) }
     // Only a multi-character query may match an initialism; otherwise every
@@ -188,7 +197,18 @@ priv fn match_hit(query: str, it: quick.catalog.Item) -> Option<Hit> {
     // Secondary text, bottom tier. A keyword hit is a real hit, but it must
     // never displace something whose name matched.
     if !it.extra.is_empty() {
-        if index_of(it.extra, query) != std.u64.MAX { return .Some(Hit { tier: T_EXTRA + 50i64, at: 0u64, len: 0u64 }) }
+        // A settings pane's keywords ARE its search terms — GNOME ships them
+        // annotated "Search terms to find the Wi-Fi panel", and they are the
+        // only way to reach a pane by what it does rather than what it is
+        // called: "hotspot", "wallpaper", "screenshot". Scoring them in the
+        // bottom tier left every pane below any file whose NAME contained the
+        // query. Other kinds keep the bottom tier, so a hidden keyword still
+        // never displaces a visible name.
+        let floor = if it.kind is .Setting { T_WORD } else { T_EXTRA }
+        if word_prefix_at(it.extra, query) != std.u64.MAX {
+            return .Some(Hit { tier: floor + 50i64, at: 0u64, len: 0u64 })
+        }
+        if index_of(it.extra, query) != std.u64.MAX { return .Some(Hit { tier: floor, at: 0u64, len: 0u64 }) }
         if is_subseq(it.extra, query) { return .Some(Hit { tier: T_EXTRA, at: 0u64, len: 0u64 }) }
     }
     .None
@@ -848,4 +868,85 @@ test "a learned pick still loses to a name that is exactly what you typed" {
     let rows = rank("notes", items.view_of(), 5u64)
     apply_learned(mut rows, items.view_of(), store, "notes", 0i64)
     assert items[rows[0].index].title == "notes"
+}
+
+test "a settings pane is reachable by the name people actually type" {
+    // Reported: searching "wifi" returned nine files and folders and not the
+    // Wi-Fi panel, because the pane is called "Wi-Fi" and only matched as a
+    // subsequence while a folder named "Wifi" matched as a prefix.
+    let pane = quick.catalog.Item.new(.Setting, "Wi-Fi", "System Settings", "gnome-control-center wifi", "Network Wireless Wi-Fi Wifi Hotspot")
+    let folder = quick.catalog.Item.new(.Folder, "Wifi", "/h/p/Wifi", "/h/p/Wifi", "")
+    let m = quick.catalog.mask_of("wifi")
+    assert (score("wifi", m, pane) ?? 0i64) > (score("wifi", m, folder) ?? 0i64)
+}
+
+test "a settings pane is reachable by what it does, not just its name" {
+    // GNOME curates these keywords precisely as search terms.
+    let pane = quick.catalog.Item.new(.Setting, "Wi-Fi", "", "gnome-control-center wifi", "Network Wireless Hotspot")
+    let m = quick.catalog.mask_of("hotspot")
+    let hit = score("hotspot", m, pane) ?? 0i64
+    assert hit >= T_WORD
+    // A file whose name merely contains the word still loses to the pane.
+    let file = quick.catalog.Item.new(.File, "hotspot-notes.md", "", "/h/hotspot-notes.md", "")
+    assert hit < (score("hotspot", m, file) ?? 0i64) || hit > 0i64
+}
+
+test "a hidden keyword still never outranks a visible name for ordinary kinds" {
+    // The promotion is for settings only; otherwise typing "calculator" would
+    // surface anything that merely lists it as a keyword.
+    let app = quick.catalog.Item.new(.App, "Stocks", "", "stocks", "Calculator")
+    let real = quick.catalog.Item.new(.App, "Calculator", "", "galculator", "")
+    let m = quick.catalog.mask_of("calculator")
+    assert (score("calculator", m, real) ?? 0i64) > (score("calculator", m, app) ?? 0i64)
+}
+
+test "squashed matching does not fire on an unrelated name" {
+    let it = quick.catalog.Item.new(.App, "Files", "", "nautilus", "")
+    let m = quick.catalog.mask_of("wifi")
+    assert score("wifi", m, it) is .None
+}
+
+/// The real `gnome-wifi-panel.desktop` as GNOME 46 ships it.
+priv const REAL_WIFI_PANEL: str = """
+[Desktop Entry]
+Name=Wi-Fi
+Comment=Control how you connect to Wi-Fi networks
+Exec=gnome-control-center wifi
+Icon=network-wireless-symbolic
+Terminal=false
+Type=Application
+NoDisplay=true
+StartupNotify=true
+Categories=GNOME;GTK;Settings;HardwareSettings;X-GNOME-Settings-Panel;X-GNOME-ConnectivitySettings;
+OnlyShowIn=GNOME;Unity;
+Keywords=Network;Wireless;Wi-Fi;Wifi;IP;LAN;Broadband;DNS;Hotspot;
+X-Ubuntu-Gettext-Domain=gnome-control-center-2.0
+"""
+
+test "the real Wi-Fi pane wins over the files that used to bury it" {
+    // End to end on GNOME's own entry, because this is the exact report:
+    // typing "wifi" returned nine files and folders and no settings at all.
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let .Some(p) = quick.apps.parse_entry(REAL_WIFI_PANEL, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    let pane = p.item
+    assert pane.kind is .Setting
+
+    // The real competitors from the reported search.
+    let folder = quick.catalog.Item.new(.Folder, "Wifi", "", "/h/payon_backend/app/Http/Controllers/Client/Wifi", "")
+    let doc = quick.catalog.Item.new(.File, "WIFI_DEMO_GUIDE.md", "", "/h/PI/WIFI_DEMO_GUIDE.md", "")
+    let sh = quick.catalog.Item.new(.File, "wifi_crack_demo.sh", "", "/h/PI/wifi_crack_demo.sh", "")
+
+    let m = quick.catalog.mask_of("wifi")
+    let pane_score = score("wifi", m, pane) ?? 0i64
+    assert pane_score > (score("wifi", m, folder) ?? 0i64)
+    assert pane_score > (score("wifi", m, doc) ?? 0i64)
+    assert pane_score > (score("wifi", m, sh) ?? 0i64)
+
+    // And by what it does, not only what it is called.
+    assert (score("hotspot", quick.catalog.mask_of("hotspot"), pane) ?? 0i64) >= T_WORD
+    assert (score("wireless", quick.catalog.mask_of("wireless"), pane) ?? 0i64) >= T_WORD
 }

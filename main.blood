@@ -38,6 +38,8 @@ enum Msg {
     Reveal
     Activate
     Dismiss
+    /// The periodic timer fired: the home directory may have changed.
+    Restat
     /// The window gained or lost keyboard focus.
     Focus { on: bool }
 }
@@ -86,6 +88,12 @@ struct State {
     /// The height the window is actually set to, which only ever grows while a
     /// query is being typed. See `settle_height`.
     panel_h: f32 = quick.panel.FIELD_H
+    /// The timer fired and the daemon loop should re-walk the home directory.
+    /// Set here, acted on there, because only the loop holds the filesystem.
+    restat: bool = false
+    /// How many items at the front of `items` came from the application scan,
+    /// so apps can be replaced without re-walking 64k paths.
+    app_count: u64 = 0u64
 }
 
 /// Updates the window height for the current rows, growing but never shrinking
@@ -119,6 +127,13 @@ priv const SYNTHETIC: u64 = std.u64.MAX
 
 /// How many previously-launched things an empty panel offers.
 const MAX_RECENTS: u64 = 6u64
+
+/// Most rows any one category may contribute.
+///
+/// Without a cap, a query matching one thing strongly brought its whole
+/// category with it — searching a project name filled all nine rows with files
+/// from that project and pushed the application below the fold.
+const MAX_PER_KIND: u64 = 4u64
 
 /// Builds a display row from an item.
 ///
@@ -202,12 +217,49 @@ fn fill_recents(mut s: State) {
         i += 1u64
     }
 
-    let r: u64 = 0u64
-    while r < best.len() {
-        let ix = best[r]
-        s.rows.push(row_of(s.items[ix]))
-        s.picks.push(ix)
-        r += 1u64
+    // Through the same grouping as search results. Without it the recents list
+    // read SETTINGS / APPLICATIONS / FOLDERS / SETTINGS, repeating a header
+    // because the rows happened to interleave by kind.
+    // No per-kind cap here: recents are already limited to MAX_RECENTS
+    // overall, and capping again would hide some of them when they happen to
+    // share a kind.
+    push_grouped(mut s, best.view_of(), MAX_RECENTS)
+}
+
+/// Appends `picks` to the row list, grouped by category.
+///
+/// A kind's position is set by its best entry and the order inside a kind is
+/// untouched, so the overall winner still leads and each header appears once.
+/// `MAX_PER_KIND` then stops one strong match from dragging eight weak
+/// siblings above everything else: ranking "firefox" first is right, but
+/// filling the panel with every other Firefox file is not.
+fn push_grouped(mut s: State, picks: [u64], per_kind: u64) {
+    let order: Vec<quick.catalog.Kind> = []
+    let i: u64 = 0u64
+    while i < picks.len() {
+        let ix = picks[i]
+        if ix < s.items.len() {
+            let k = s.items[ix].kind
+            if !kind_listed(order.view_of(), k) { order.push(k) }
+        }
+        i += 1u64
+    }
+
+    let g: u64 = 0u64
+    while g < order.len() {
+        let want = order[g]
+        let taken: u64 = 0u64
+        let j: u64 = 0u64
+        while j < picks.len() {
+            let ix = picks[j]
+            if ix < s.items.len() && s.items[ix].kind == want && taken < per_kind {
+                s.rows.push(row_of(s.items[ix]))
+                s.picks.push(ix)
+                taken += 1u64
+            }
+            j += 1u64
+        }
+        g += 1u64
     }
 }
 
@@ -270,31 +322,13 @@ fn refresh(mut s: State) {
     //
     // Without this the headers interleave — SETTINGS, FOLDERS, FILES, SETTINGS
     // again — which reads as noise even though the ranking underneath is right.
-    let order: Vec<quick.catalog.Kind> = []
+    let ordered: Vec<u64> = []
     let i: u64 = 0u64
     while i < scored.len() {
-        let ix = scored[i].index
-        if ix < s.items.len() {
-            let k = s.items[ix].kind
-            if !kind_listed(order.view_of(), k) { order.push(k) }
-        }
+        ordered.push(scored[i].index)
         i += 1u64
     }
-
-    let g: u64 = 0u64
-    while g < order.len() {
-        let want = order[g]
-        let j: u64 = 0u64
-        while j < scored.len() {
-            let ix = scored[j].index
-            if ix < s.items.len() && s.items[ix].kind == want {
-                s.rows.push(row_of(s.items[ix]))
-                s.picks.push(ix)
-            }
-            j += 1u64
-        }
-        g += 1u64
-    }
+    push_grouped(mut s, ordered.view_of(), MAX_PER_KIND)
 
     s.rows.push(quick.panel.Row {
         title: "Search the web for \"${q}\""
@@ -316,6 +350,11 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     // Clicking anywhere outside dismisses the panel, the way Spotlight does.
     sh.on_change({ info => Msg.Focus { on: info.focused } })
     if s.sig_fd >= 0i32 { sh.fd(s.sig_fd, .Woke) }
+    // The index was built once at login and never rebuilt, so a file saved or
+    // an app installed since then simply could not be found. Apps are rescanned
+    // on every open because that costs milliseconds; the home walk takes
+    // seconds, so it runs on a timer and only while the panel is hidden.
+    sh.every("restat", std.time.seconds(300i64), .Restat)
 }
 
 fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
@@ -404,6 +443,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         // Escape clears a non-empty query first and only then hides, which is
         // what Spotlight does.
+        .Restat => s.restat = true
         .Dismiss => {
             if !s.query.is_empty() {
                 s.query = ""
@@ -435,6 +475,49 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
     if ix == SYNTHETIC || ix >= s.items.len() { return "" }
     let _ = try { quick.exec.launch(s.items[ix])? } catch { std.sys.IoError { .. } => () }
     s.items[ix].action.clone()
+}
+
+/// Rebuilds the whole catalog: applications first, then the home walk.
+///
+/// Applications are kept at the FRONT, so `rescan_apps` can replace them
+/// without touching the 64k paths behind them.
+fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.items = quick.apps.scan()
+    s.app_count = s.items.len()
+    // ponytail: the home walk runs synchronously, so a very large home stalls
+    // the daemon. It runs at login and then only while the panel is hidden, so
+    // nobody is waiting on it; move it to a std.tasks scope if that changes.
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return }
+    let files = quick.files.scan_home(home, MAX_FILES) ?? []
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        s.items.push(files[fi].clone())
+        fi += 1u64
+    }
+}
+
+/// Replaces just the application entries, keeping the file index intact.
+///
+/// This runs on every open because it costs milliseconds for ~111 entries,
+/// and installing something and not finding it is the sharpest version of the
+/// "index is stale" complaint.
+fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let fresh = quick.apps.scan()
+    if fresh.len() == 0u64 { return }
+    let tail: Vec<quick.catalog.Item> = []
+    let i = s.app_count
+    while i < s.items.len() {
+        tail.push(s.items[i].clone())
+        i += 1u64
+    }
+    s.items = move fresh
+    s.app_count = s.items.len()
+    let j: u64 = 0u64
+    while j < tail.len() {
+        s.items.push(tail[j].clone())
+        j += 1u64
+    }
 }
 
 /// Opens the folder containing the selected result, the way Cmd+Enter does in
@@ -483,26 +566,11 @@ fn run_daemon() -> u8
         return 1u8
     }
 
-    state.items = quick.apps.scan()
-    let app_count = state.items.len()
-
-    // ponytail: the home walk runs synchronously at startup, so a very large
-    // home delays the daemon becoming usable. Acceptable because the daemon
-    // starts at login; move it to a std.tasks background scope if that stops
-    // being true.
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
-        let files = quick.files.scan_home(home, MAX_FILES) ?? []
-        let fi: u64 = 0u64
-        while fi < files.len() {
-            state.items.push(files[fi].clone())
-            fi += 1u64
-        }
-    }
+    build_index(mut state)
     state.frec = quick.frecency.load()
     state.now_ns = std.time.wall_ns()
     apply_boosts(mut state.items, state.frec, state.now_ns)
-    std.sys.Stdio.eprintln("quick: indexed ${app_count} applications, ${state.items.len() - app_count} paths, ${state.frec.len()} remembered")
+    std.sys.Stdio.eprintln("quick: indexed ${state.app_count} applications, ${state.items.len() - state.app_count} paths, ${state.frec.len()} remembered")
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -538,6 +606,16 @@ fn run_daemon() -> u8
             if state.visible && state.had_focus && act != 1u64 {
                 state.visible = false
                 state.had_focus = false
+            }
+        }
+
+        // The home walk takes seconds, so it only runs while the panel is
+        // hidden; a stale result list is far better than a frozen panel.
+        if state.restat {
+            state.restat = false
+            if !state.visible {
+                build_index(mut state)
+                apply_boosts(mut state.items, state.frec, std.time.wall_ns())
             }
         }
 
@@ -589,6 +667,10 @@ fn run_daemon() -> u8
             state.focus_lost = false
             if state.visible {
                 state.query = ""
+                // Pick up anything installed since the last open. Milliseconds
+                // for ~111 entries, and installing an app then failing to find
+                // it is the sharpest form of a stale index.
+                rescan_apps(mut state)
                 // Re-decay on every show: a panel opened a week later must
                 // rank by what is current then, not by what was hot at login.
                 state.now_ns = std.time.wall_ns()
@@ -605,8 +687,24 @@ fn run_daemon() -> u8
 fn toggle() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let pid = read_pid()
     if pid == 0u64 { return false }
+    // Verify the pid is still OUR daemon before signalling it. A pidfile
+    // outlives a daemon that was killed, and Linux recycles pids, so this
+    // otherwise fires SIGUSR1 at whatever unrelated process inherited the
+    // number — whose default action for SIGUSR1 is to die.
+    if !is_our_daemon(pid) { return false }
     try { std.sys.Process.kill(pid, std.os.SIGUSR1)? } catch { std.os.Errno { .. } => return false }
     true
+}
+
+/// Whether `pid` names a live process whose executable is this launcher.
+///
+/// `/proc/<pid>/comm` is the kernel's own view of the process name, truncated
+/// to 15 bytes, so it cannot be forged by an argv rewrite the way
+/// `/proc/<pid>/cmdline` can.
+pub fn is_our_daemon(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0u64 { return false }
+    let comm = std.sys.Fs.read_text("/proc/${pid}/comm") ?? ""
+    comm.trim() == "quick"
 }
 
 priv fn pid_path() -> str needs { std.sys.Env } {
