@@ -22,6 +22,10 @@ Scope: Linux desktop launchers, assessed 2026-12-31. The quick column reflects o
 
 Legend: ✓ present · – absent · *partial* with the qualification.
 
+**Updated after implementation.** Eight features were built against this
+matrix; their rows now read ✓, except cancellable queries, which is honestly
+*partial* — the scan is sliced and resumable but nothing abandons it yet.
+
 ---
 
 ## What quick already does well
@@ -54,16 +58,16 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | File content search / preview | *partial* (preview, category filters) | – | – | – | |
 | Full-path matching (not just basename) | ✓ | n/a | ✓ (option) | – | quick matches basename only; the path is substituted at render time. |
 | Path browser (`~`, `/`, Tab-complete) | – | ✓ | ✓ | – | Reaches un-indexed files. quick has no typed-path mode. |
-| Files outside `$HOME` | ✓ (configurable roots) | ✓ (typed path) | ✓ (configurable roots) | – | Hard-coded to `$HOME` + app dirs. |
+| Files outside `$HOME` | ✓ (configurable roots) | ✓ (typed path) | ✓ (configurable roots) | ✓ | One absolute path per line in `~/.config/quick/roots`, walked with the same exclusions and the REMAINING item budget, so ten roots cannot multiply the memory ceiling. A missing root is skipped silently. |
 | Hidden / dotfiles | ✓ (option) | ✓ (on dot prefix) | ✓ (option) | – | Every dotted name is skipped, file or dir. |
 | `$PATH` binaries / run arbitrary command | *partial* (script commands, dmenu) | ✓ (`#!` shortcuts) | ✓ (`>` trigger) | – | **`catalog.Kind.Command` has a weight, a section label and an exec plan, but nothing constructs one.** CLAUDE.md's "shell commands" claim is false. |
 | Web-search fallback row | ✓ (quicklinks) | ✓ (`is_default_search`) | ✓ (11 engines, fallback flags) | *partial* | quick always appends one Google row; not configurable, no bang syntax. |
 | Browser bookmarks / history | ✓ | – (21 extensions) | ✓ (Chromium + Firefox) | – | |
 | Browser tabs | ✓ (WebExtension + native messaging) | – | – | – | |
-| Clipboard history as a source | ✓ | – | ✓ | – | |
+| Clipboard history as a source | ✓ | – | ✓ | ✓ | Owns the X11 CLIPBOARD selection in `x11_panel.c` and polls the owner every 2s (XFIXES headers are absent here). **Memory only, deliberately** — clipboards carry passwords, and persisting them to a plaintext file in `$HOME` would be a liability dressed as a feature. |
 | Running windows as a source | ✓ | *partial* (raise-on-launch only) | *partial* (`x_window_switcher` Python plugin) | – | |
-| Session / power actions | ✓ | – | ✓ | – | **`apps.system_items` builds 5 verified `gdbus` items; its only caller is its own test.** |
-| Trash | ✓ | – | ✓ | – | `exec.trash_argv` exists, unwired. |
+| Session / power actions | ✓ | – | ✓ | ✓ | Lock, suspend, log out, restart, power off. **Guarded**: three characters AND a word-prefix match, so `po` + Enter cannot power the machine off. |
+| Trash | ✓ | – | ✓ | ✓ | Shift+Delete, via `gio trash`. Files and folders only; never reachable from a bare Enter. |
 | Emoji / Unicode | ✓ | – | ✓ (Python plugin) | – | |
 | Snippets | ✓ | – | ✓ | – | |
 | Offline docsets (Dash/Zeal) | – | – (extension) | ✓ | – | |
@@ -88,9 +92,9 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Per-kind result caps / sectioning | – | – | – | ✓ | `MAX_RESULTS` 24, `MAX_PER_KIND` 4, grouped under section headers. |
 | Trigger prefixes / keywords | ✓ | ✓ (mandatory for extensions) | ✓ (per-handler, user-editable) | – | quick has no triggered mode at all; one global query space. |
 | Fallback handlers on no match | ✓ (configurable) | ✓ | ✓ (user-sortable) | *partial* | quick's web row is always last, so "no results" is unreachable — and therefore so is a real empty state. |
-| Match highlighting in results | ✓ | ✓ (LCS table) | – | – | **`Scored.hit_at`/`hit_len` are computed on every keystroke for every candidate and discarded; `panel.render` has no highlight pass.** |
+| Match highlighting in results | ✓ | ✓ (LCS table) | – | ✓ | The matched run is drawn at `FACE_SEMIBOLD`. Weight, not colour: the title already sits at the top of the panel's range, so a brighter ink measured 1.12:1 against its surround and rendered as nothing. |
 | User-configurable match strictness | *partial* | – | ✓ (per-handler fuzzy checkbox, 25% tolerance) | – | |
-| Cancellable / async queries | ✓ | ✓ (debounce, streamed results) | ✓ (QCoro, stop predicate) | – | quick's pipeline is synchronous; it is fast enough because the corpus is local and pre-masked. |
+| Cancellable / async queries | ✓ | ✓ (debounce, streamed results) | ✓ (QCoro, stop predicate) | *partial* | The scan is now sliced and resumable (`rank.matching_from`), which is the hard half, and a sliced scan provably finds what one pass finds. But `refresh` still drives every slice to completion: there is no way to peek the message queue mid-scan, so nothing is abandoned yet. Finishing it means holding scan state across daemon turns and streaming rows in. |
 
 ## Actions
 
@@ -101,10 +105,10 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Correct `Exec=` quoting / field codes | ✓ | ✓ | ✓ | ✓ | `exec.argv_of` implements real quote rules; `strip_field_codes` handles `%%`. |
 | Focus existing window instead of relaunch | ✓ (configurable default) | ✓ (`raise_if_started`, X11) | – | – | |
 | Open file with default handler | ✓ | ✓ | ✓ | ✓ | `xdg-open`. |
-| Reveal in file manager | ✓ | – | ✓ | *partial* | Ctrl+Enter opens the **parent folder** via `xdg-open`; the file is not highlighted. `exec.reveal_argv` + `exec.file_uri` (FileManager1 `ShowItems`) exist with no caller. |
-| Copy path / copy item to clipboard | ✓ | ✓ | ✓ | – | `exec.copy_path_argv` (xclip) exists, no caller, no key, no row. |
+| Reveal in file manager | ✓ | – | ✓ | ✓ | Ctrl+Enter calls FileManager1 `ShowItems`, so the file is SELECTED, falling back to opening the parent where that interface is absent. |
+| Copy path / copy item to clipboard | ✓ | ✓ | ✓ | ✓ | **Ctrl+Insert**, not Ctrl+C: the query field consumes every `Char` key. Copies the path, the command, the clip, or the calculator answer. No xclip — the daemon owns the selection itself; verified by pasting into xclip and GTK, UTF-8 intact. |
 | Copy calculator result | ✓ | ✓ (Enter) | ✓ | – | **Enter on a calc row discards the answer.** `main.activate` returns `""` for `.Calc`, but the daemon loop then hides the panel and clears the query regardless, so the result and the expression are both lost. `exec.plan`'s own comment claims "the panel copies the result to the clipboard instead". Nothing does. |
-| Trash / delete | ✓ | – | ✓ | – | `exec.trash_argv` (`gio trash`) exists, unwired. |
+| Trash / delete | ✓ | – | ✓ | ✓ | Shift+Delete, `gio trash`. |
 | Paste into focused window | ✓ (setcap'd input server) | – | ✓ (xdotool, X11 only) | – | |
 | Multiple actions per result | ✓ (ActionPanel) | *partial* (one alternate via Alt+Enter) | ✓ (ordered action list) | *partial* | quick has exactly two: Enter and Ctrl+Enter (reveal, File/Folder only). |
 | Activate without closing | ✓ | ✓ (`ExtensionCustomAction`) | ✓ (Ctrl+Shift+Return) | – | |
@@ -185,7 +189,7 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Date / time arithmetic | *partial* (SoulverCore only) | – | ✓ (datetime + `tz`) | – | |
 | Calculator history | ✓ (searchable) | – | – | – | |
 | Thousands-separated output | ✓ | – | ✓ | ✓ | Exact integer printing below 2^53. |
-| Clipboard history | ✓ (SQLite, pinning, tagging, encryption) | – | ✓ (last N, optional persistence) | – | |
+| Clipboard history | ✓ (SQLite, pinning, tagging, encryption) | – | ✓ (last N, optional persistence) | *partial* | Last 64, searchable by content, newest first, re-copy moves to front. No pinning, no tagging, and no persistence **by choice**. |
 | Snippets / text expansion | ✓ (system-wide, placeholders) | – | ✓ (files + paste) | – | |
 | Emoji picker | ✓ | – | ✓ | – | |
 | Window switcher | ✓ (7 backends) | – | *partial* (Python/X11) | – | |
@@ -225,12 +229,12 @@ Cost is judged against this specific stack: GNOME 46 on X11, Blood, the `ui` pac
 1. **Enter on a calculator row copies the result.** The row renders, the comment in `exec.plan` claims the behaviour, and nothing happens. → `.Calc` returns the formatted result string and `plan` returns `exec.copy_path_argv`'s xclip shape (or `wl-copy`-free equivalent). One match arm plus one argv builder reuse.
 2. **Session and power actions.** Five items with verified `gdbus` argv sit in `apps.system_items` reachable only from its own test. → Append them in `main.build_index` and implement the exact-title gate its own doc comment demands. Half a day, most of it the gate.
 3. **Failed-launch feedback.** `exec.run_argv` and `exec.reason` implement the whole path; `main.activate` swallows `IoError` and closes the panel. → Route `activate`/`reveal` through `run_argv`, add one error row kind to `panel.render`. The render side is the only new code.
-4. **Copy path and trash rows.** `copy_path_argv` and `trash_argv` both exist. → Bind Ctrl+C and Shift+Delete in `main.draw` and dispatch per kind. Two key arms; no new row type needed if they act on the selection silently.
+4. ~~**Copy path and trash rows.**~~ **Done.** Needed more than two key arms: X11 has no clipboard daemon, so copying meant owning the CLIPBOARD selection and answering `SelectionRequest` every turn. Ctrl+C was also unbindable — the query field eats every `Char` key — so copy is Ctrl+Insert.
 5. **Reveal that actually highlights.** `exec.reveal_argv` + `file_uri` implement FileManager1 `ShowItems`; `main.reveal` uses `xdg-open` on the parent instead. → Swap the call, keep the parent-open as the fallback when the D-Bus call fails.
 
 ### Tier 2 — high daily value, real but bounded work
 
-6. **Match highlighting.** `Scored.hit_at`/`hit_len` are already computed for every candidate on every keystroke and thrown away. → A split-text pass in `panel.render` using `ui` text runs at two colours. The ranking half is free; the cost is entirely in the renderer, and `ui`'s text model decides how painful.
+6. ~~**Match highlighting.**~~ **Done**, but not "at two colours" as predicted: the title already sits at the top of the panel's range, so a brighter ink measured 1.12:1 against its surround — invisible. It is a weight (`FACE_SEMIBOLD`) instead.
 7. **Icons in results.** The biggest felt difference against all three rivals. → Resolve `Icon=` through the hicolor/Adwaita theme (name → path, with the standard size/scale search order), load PNG/SVG through `ui`, cache by path, and leave files and folders on MIME-generic fallbacks. Several days, and SVG support is whatever `ui` gives you.
 8. **Multi-monitor and scale.** `quick_x11_screen_size` returns the X11 *root* size, which on multi-head is the union of all outputs, so `main.place` centres the panel across the combined desktop and it straddles the seam. → Add a RANDR (or Xinerama) query to `x11_panel.c` returning the CRTC under the pointer, and have `main.place` centre within it; carry the scale factor into the `panel` constants. The query is ~40 lines of xcb; plumbing scale through fixed pt constants is the larger half.
 9. **Window switching.** Cheap on X11 and genuinely useful daily. → Read `_NET_CLIENT_LIST` + `_NET_WM_NAME` + `WM_CLASS` in the C shim, emit `Kind` rows, activate with the `_NET_ACTIVE_WINDOW` client message `present` already sends. Reuses the existing focus machinery; the only new concept is a live (non-indexed) source.
@@ -246,7 +250,7 @@ Cost is judged against this specific stack: GNOME 46 on X11, Blood, the `ui` pac
 
 ### Tier 4 — expensive, and the return is narrower than it looks
 
-16. **Clipboard history.** → Requires owning an X11 selection, a `SelectionNotify` loop in the shim, an on-disk store and an eviction policy. The most code of anything on this list for a feature that `gpaste`/`copyq` already provide alongside the launcher.
+16. ~~**Clipboard history.**~~ **Done**, and the estimate was right about the selection loop and wrong about the store: it is memory-only on purpose, so there is no on-disk format and no eviction policy beyond a 64-entry cap.
 17. **Browser bookmarks and history.** → Chromium bookmarks are JSON (tractable); Firefox is SQLite, which means either a dependency or a reader. Scope it to Chromium-family JSON and it drops to Tier 3.
 18. **Single-instance locking.** → `flock` on the pidfile. Trivially cheap, listed low only because the failure it prevents is rare and self-inflicted.
 19. **Plugin or extension API.** → The defining feature of all three rivals and the one with the worst ratio here: a stable ABI, a process or socket protocol, a result schema, and a security story, for a launcher with one user. Ulauncher's own docs concede extensions "cannot change the behaviour or appearance" — most of what people actually want from a plugin system, quick can get from items 1–10 directly.

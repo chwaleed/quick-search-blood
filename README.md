@@ -9,9 +9,10 @@ the top of the screen. Type. Results rank live, grouped by category.
 
 ![The quick panel, searching "blue"](docs/media/panel.png)
 
-It searches installed **applications**, **GNOME settings panes**, and **files
-and folders**, evaluates **arithmetic and unit conversions** inline, and falls
-back to a **web search**. It learns what you pick.
+It searches installed **applications**, **GNOME settings panes**, **files and
+folders** (including roots outside `$HOME`), your **clipboard history**, and
+**session actions**; evaluates **arithmetic and unit conversions** inline; and
+falls back to a **web search**. It learns what you pick.
 
 [![CI](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -238,13 +239,11 @@ Knowingly unfinished:
 
 - **No `$PATH` command search.** `Kind.Command` has a weight, a section label
   and a launch plan, but nothing constructs one — it exists only in tests.
-- **No session actions** (lock, log out, suspend). `apps.system_items` builds
-  five verified `gdbus` items and is called only by its own test.
 - No icons yet for applications or settings panes.
-- Matched characters are not highlighted.
 - No "no results" row, and no inline error when a launch fails.
-- <kbd>Ctrl</kbd>+<kbd>C</kbd> cannot copy: clipboard writes need a `ui.Window`
-  the runner never hands out, so it wants real X11 selection ownership.
+- Queries are **sliced but not yet abandoned**: the scan is resumable, but
+  `refresh` still drives every slice to completion, because there is no way to
+  peek the message queue mid-scan.
 - The file index refreshes on a five-minute timer rather than through inotify.
 - Rounded corners are hard-edged; see above.
 - **X11 only.** Wayland needs a different hotkey path and placement story.
