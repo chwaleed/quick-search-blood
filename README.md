@@ -13,9 +13,9 @@ It searches installed **applications**, **GNOME settings panes**, **files and
 folders**, **`$PATH` commands**, evaluates **arithmetic and unit conversions**
 inline, and falls back to a **web search**. It learns what you pick.
 
+[![CI](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform: GNOME / X11](https://img.shields.io/badge/platform-GNOME%20%2F%20X11-lightgrey)
-![Tests: 153](https://img.shields.io/badge/tests-153%20passing-brightgreen)
 
 ---
 
@@ -215,7 +215,9 @@ The architecture and the behaviour each module owes are in
 
 ## Status and limitations
 
-Working, and used daily on the machine it was built on. **153 tests pass.**
+Working, and used daily on the machine it was built on. 153 tests pass, and
+CI builds the whole toolchain from scratch on a clean Ubuntu runner — so the
+install steps above are verified, not just written down.
 
 Knowingly unfinished:
 
