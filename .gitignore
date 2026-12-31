@@ -10,3 +10,6 @@
 
 # Agent worktrees and local session state
 .claude/
+
+# Design-tool render output (regenerate with `impeccable shot`)
+.impeccable/

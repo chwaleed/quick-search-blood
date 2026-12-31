@@ -1,0 +1,60 @@
+name: Bug report
+description: Something does not work as described
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. The environment questions below are not
+        bureaucracy — most reports here turn out to hinge on the session type
+        or on whether the daemon is actually running.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got instead.
+      placeholder: |
+        I typed "wifi" and the Wi-Fi settings pane did not appear; only files did.
+    validations:
+      required: true
+
+  - type: input
+    id: session
+    attributes:
+      label: Session type
+      description: "Output of: echo $XDG_SESSION_TYPE"
+      placeholder: x11
+    validations:
+      required: true
+
+  - type: input
+    id: gnome
+    attributes:
+      label: GNOME version
+      description: "Output of: gnome-shell --version"
+      placeholder: GNOME Shell 46.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: running
+    attributes:
+      label: Was the daemon running?
+      description: "pgrep -x quick"
+      options:
+        - "Yes"
+        - "No"
+        - "Not sure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: stderr
+    attributes:
+      label: Daemon output
+      description: >
+        Run `./quick daemon` in a terminal and paste anything it prints.
+        For a hotkey, focus or show/hide problem, run it as
+        `QUICK_TRACE=1 ./quick daemon` — that is usually the deciding evidence.
+      render: text

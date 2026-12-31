@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # pkg/ui compiles C that uses `#embed`, a C23 directive Clang 18 does
+      # not implement, so 19 is a hard floor rather than a preference.
+      - name: Install Clang 19
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang-19 lld-19
+
+      # `ui` hardcodes /usr/local for the renderer: -I/usr/local/include,
+      # -L/usr/local/lib and an rpath. Putting it anywhere else is refused,
+      # because include paths are sandboxed to a fetched package's root.
+      - name: Install wgpu-native v29
+        run: |
+          curl -fsSL -o wgpu.zip \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip
+          unzip -q wgpu.zip -d wgpu
+          sudo cp -r wgpu/include/webgpu /usr/local/include/
+          sudo cp wgpu/lib/libwgpu_native.so wgpu/lib/libwgpu_native.a /usr/local/lib/
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache the Blood store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ hashFiles('package.lock') }}
+          restore-keys: blood-${{ runner.os }}-
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        env:
+          BLOOD_CC: /usr/bin/clang-19
+        run: blood test
+
+      # Lint is reported but does not gate: the repo carries known findings,
+      # several of them exports that are wired up in a later commit. Tighten
+      # this to a gate once that backlog is clear.
+      - name: Lint
+        run: blood lint || true

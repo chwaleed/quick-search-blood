@@ -1,0 +1,30 @@
+name: Feature request
+description: Suggest something quick should do
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: >
+        Describe the task, not the feature. "I want to reach my display
+        settings without the mouse" leads somewhere better than "add a
+        settings plugin".
+    validations:
+      required: true
+
+  - type: textarea
+    id: prior
+    attributes:
+      label: How do other launchers do it
+      description: >
+        Optional, but useful. Raycast, Alfred, Ulauncher, Albert and Vicinae
+        have all solved most of this ground; a pointer saves a lot of research.
+
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Checked already
+      options:
+        - label: I read the "Status and limitations" section of the README
+          required: true
