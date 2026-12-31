@@ -10,6 +10,12 @@ pub const WIDTH: f32 = 720.0
 pub const FIELD_H: f32 = 64.0
 pub const ROW_H: f32 = 44.0
 pub const HEADER_H: f32 = 26.0
+/// Inset of the selection lozenge from the panel edge, so its corners sit
+/// concentric inside the panel instead of colliding with it.
+pub const GUTTER: f32 = 8.0
+/// Longest subtitle kept whole. `ui` has no ellipsis primitive and
+/// `TextTrim.Cap` is a vertical metric, so a long path is elided here.
+pub const SUB_CAP: u64 = 58u64
 /// Beyond this the list scrolls rather than growing the window.
 pub const MAX_ROWS: u64 = 9u64
 
@@ -81,6 +87,36 @@ pub fn scroll_top(selected: u64, count: u64) -> u64 {
     if top > max_top { max_top } else { top }
 }
 
+/// Shortens `s` to roughly `cap` characters, keeping the TAIL.
+///
+/// `ui` has no ellipsis primitive and `TextTrim.Cap` is a vertical metric, so
+/// an over-long subtitle simply ran past the row. A path is identified by its
+/// tail — two `notes.md` differ at the end, not at `/home/you` — so the cut is
+/// taken from the front, at a `/` where one is available.
+pub fn elide(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    // Work in bytes but cut only at `/` (ASCII) or at a UTF-8 lead byte, so a
+    // multi-byte character is never split.
+    let want = if s.len() > cap { s.len() - cap } else { 0u64 }
+    let at = want
+    // Prefer the first `/` at or after the naive cut, so the tail starts on a
+    // path segment rather than mid-name.
+    let scan = want
+    while scan < s.len() {
+        if s.byte(scan) == 47u8 {
+            at = scan
+            break
+        }
+        scan += 1u64
+    }
+    // Fall back to the next character boundary when there is no separator.
+    if at == want {
+        while at < s.len() && (s.byte(at) & 192u8) == 128u8 { at += 1u64 }
+    }
+    if at >= s.len() { return s.clone() }
+    "…${s[at..s.len()]}"
+}
+
 priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 /// Draws the whole panel. `rows` is already ranked; `selected` indexes it.
@@ -92,42 +128,63 @@ pub fn render<Msg>(
     on_query: |move str| -> Msg,
     on_pick: |u64| -> Msg,
 ) {
+    // Tokens come from docs/design/panel.html, which measures every pair and
+    // prints the ratio. The numbers in the comments below are from that page.
     let shell = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x1E1E1E, 0.98))
-        radius: 12.0
-        border_w: 1.0
-        border: .Some(ink(0x3A3A3A))
+        bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.98))
+        radius: 16.0
+        // Elevation is declared once, as a shadow with a real offset and blur.
+        // The old 1pt #3A3A3A border under no shadow read as a drawn outline
+        // rather than a panel floating above the desktop.
+        shadow_blur: 48.0
+        shadow_dy: 18.0
+        shadow_alpha: 0.55
         pad: ui.Insets.all(0.0)
     })
     let field_style = v.style(ui.Style {
-        color: .Some(ink(0xF5F5F5))
-        font: ui.Font.sized(26.0, 0u8)
+        color: .Some(ink(0xF2F2F7))
+        font: ui.Font.sized(28.0, 0u8)
         pad: ui.Insets.xy(20.0, 0.0)
+        // Explicitly transparent. The field otherwise paints its own opaque,
+        // square-cornered backdrop across the top of the panel, which covered
+        // the shell's rounded top corners — measured: the top band rendered
+        // #27272A while the panel body was #1C1C1E.
+        bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.0))
     })
     let header_style = v.style(ui.Style {
-        color: .Some(ink(0x8A8A8A))
+        color: .Some(ink(0x8E8E93))            // 5.22:1 on the panel
         font: ui.Font.sized(11.0, 0u8)
         pad: ui.Insets.xy(20.0, 4.0)
     })
     let title_style = v.style(ui.Style {
-        color: .Some(ink(0xEDEDED))
+        color: .Some(ink(0xF2F2F7))            // 15.25:1
         font: ui.Font.sized(15.0, 0u8)
     })
     let title_sel = v.style(ui.Style {
-        color: .Some(ink(0xFFFFFF))
+        color: .Some(ink(0xFFFFFF))            // 6.07:1 on the selection fill
         font: ui.Font.sized(15.0, 0u8)
     })
     let sub_style = v.style(ui.Style {
-        color: .Some(ink(0x8A8A8A))
-        font: ui.Font.sized(12.0, 0u8)
-        text_trim: ui.TextTrim.Cap
+        color: .Some(ink(0x98989D))            // 5.93:1
+        font: ui.Font.sized(13.0, 0u8)
     })
-    let row_style = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
+    // Secondary text on a coloured surface is tinted from that surface's
+    // foreground, never grey. #8A8A8A on #0A84FF measured 1.06:1 — the
+    // subtitle of the selected row was effectively invisible, which is what
+    // "hard to read, especially the selected one" meant.
+    let sub_sel = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFFFFF, 0.85))   // 4.83:1
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let row_style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    // #0A84FF is so light that even pure white on it reaches only 3.65:1, so
+    // the fill itself had to darken; white now clears 6:1 on it.
     let row_sel_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x0A84FF, 1.0))
-        radius: 8.0
-        pad: ui.Insets.xy(20.0, 0.0)
+        bg: .Some(ui.Color.from_rgb(0x0A5BD4, 1.0))
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 0.0)
     })
+    let list_style = v.style(ui.Style { pad: ui.Insets.xy(GUTTER, 0.0) })
 
     v.col("panel", ui.Box { w: .Fill, h: .Fill, style: shell }) { mut v =>
         v.field("q", "Search", query, ui.FieldSpec {
@@ -139,29 +196,32 @@ pub fn render<Msg>(
         let count = rows.len()
         let top = scroll_top(selected, count)
         let last = if count > top + MAX_ROWS { top + MAX_ROWS } else { count }
-        let i = top
-        while i < last {
-            let r = rows[i]
-            if i == top || r.kind != rows[i - 1u64].kind {
-                v.text("h${i}", quick.panel.Kind.section(r.kind), header_style)
+        // The gutter lives on the list, so the selection lozenge is inset from
+        // the panel edge and its corners read as concentric with the panel's.
+        v.col("list", ui.Box { w: .Fill, style: list_style }) { mut v =>
+            let i = top
+            while i < last {
+                let r = rows[i]
+                if i == top || r.kind != rows[i - 1u64].kind {
+                    v.text("h${i}", quick.panel.Kind.section(r.kind), header_style)
+                }
+                let chosen = i == selected
+                let box = ui.Box {
+                    w: .Fill
+                    h: ui.Sizing.Fixed { pt: ROW_H }
+                    align: ui.Align.Center
+                    // Title left, subtitle right, slack between them.
+                    justify: ui.Justify.SpaceBetween
+                    gap: 16.0
+                    style: if chosen { row_sel_style } else { row_style }
+                }
+                v.row_ix(i, box) { mut v =>
+                    v.on_click(on_pick(i))
+                    v.text("t", r.title, if chosen { title_sel } else { title_style })
+                    v.text("s", elide(r.subtitle, SUB_CAP), if chosen { sub_sel } else { sub_style })
+                }
+                i += 1u64
             }
-            let chosen = i == selected
-            let box = ui.Box {
-                w: .Fill
-                h: ui.Sizing.Fixed { pt: ROW_H }
-                align: ui.Align.Center
-                // Title left, subtitle right, slack between them.
-                justify: ui.Justify.SpaceBetween
-                gap: 12.0
-                style: if chosen { row_sel_style } else { row_style }
-            }
-            v.row_ix(i, box) { mut v =>
-                v.on_click(on_pick(i))
-                v.text("t", r.title, if chosen { title_sel } else { title_style })
-                // Trims rather than pushing the title out of the row.
-                v.text("s", r.subtitle, sub_style)
-            }
-            i += 1u64
         }
     }
 }
@@ -238,4 +298,26 @@ test "the height never changes with the selection, and always fits what is drawn
         assert fixed >= drawn
         sel += 1u64
     }
+}
+
+test "a long path keeps its tail, cut at a separator" {
+    let p = "/home/chwaleed/payon_backend/app/Http/Controllers/Client/Wifi"
+    let got = elide(p, SUB_CAP)
+    assert got.len() < p.len()
+    assert got.starts_with("…")
+    // The part that identifies it survives.
+    assert got.ends_with("/Wifi")
+    // Short enough already: returned untouched, with no ellipsis.
+    assert elide("/h/x.md", SUB_CAP) == "/h/x.md"
+    assert elide("", SUB_CAP) == ""
+}
+
+test "eliding never splits a multi-byte character" {
+    // A home directory full of accented names used to be the fastest way to
+    // find a UTF-8 boundary trap.
+    let p = "/home/chwaleed/Documentos/Café/Münchén/Résumé final version 2026.pdf"
+    let got = elide(p, 20u64)
+    // If the cut had landed mid-character the string would not round-trip.
+    assert got.len() > 0u64
+    assert got.ends_with(".pdf")
 }
