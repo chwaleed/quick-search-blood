@@ -37,6 +37,10 @@ pub const DRAW_RADIUS: f32 = 8.0
 /// Inset of the selection lozenge from the panel edge, so its corners sit
 /// concentric inside the panel instead of colliding with it.
 pub const GUTTER: f32 = 8.0
+/// The hairline under the query field.
+pub const DIVIDER_H: f32 = 1.0
+/// Breathing room under the last row, from the design file.
+pub const LIST_PAD_BOTTOM: f32 = 10.0
 /// Longest subtitle kept whole. `ui` has no ellipsis primitive and
 /// `TextTrim.Cap` is a vertical metric, so a long path is elided here.
 pub const SUB_CAP: u64 = 58u64
@@ -92,7 +96,10 @@ pub fn height_for(rows: [Row]) -> f32 {
         if headers > worst { worst = headers }
         top += 1u64
     }
-    FIELD_H + shown.to_f32() * ROW_H + worst.to_f32() * HEADER_H + 10.0
+    FIELD_H + DIVIDER_H + GUTTER
+        + shown.to_f32() * ROW_H
+        + worst.to_f32() * HEADER_H
+        + LIST_PAD_BOTTOM
 }
 
 /// Clamps a selection into range, keeping 0 for an empty list.
@@ -228,7 +235,19 @@ pub fn render<Msg>(
         radius: 10.0
         pad: ui.Insets.xy(12.0, 0.0)
     })
-    let list_style = v.style(ui.Style { pad: ui.Insets.xy(GUTTER, 0.0) })
+    let list_style = v.style(ui.Style {
+        pad: ui.Insets { left: GUTTER, top: GUTTER, right: GUTTER, bottom: LIST_PAD_BOTTOM }
+    })
+    // A hairline, not a border: it separates the query from its results and
+    // carries no elevation of its own.
+    // Stated as the composited result, not white at 8%: this renderer blends
+    // in linear space, so an 8% white hairline came out at (85,85,86) — about
+    // a quarter white, three times the intended weight. #2E2E30 is exactly
+    // what rgba(255,255,255,0.08) over #1C1C1E produces in the design file.
+    let divider_style = v.style(ui.Style {
+        bg: .Some(ink(0x2E2E30))
+        corners: ui.CornerShape.Sharp
+    })
 
     // The rounded fill lives on an INNER container. `ui` paints the root
     // container full-bleed and ignores its radius — verified by rendering at
@@ -243,6 +262,16 @@ pub fn render<Msg>(
         }, on_query)
 
         let count = rows.len()
+        // Only when there is something to separate from. A rule under an empty
+        // field would be a line drawn across the bottom of the panel.
+        if count > 0u64 {
+            // A container with a background, not a spacer: a spacer is a
+            // layout node and paints nothing, so the first attempt at this
+            // rule was invisible.
+            v.col("rule", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: DIVIDER_H }, style: divider_style }) { mut v =>
+                v.decorative()
+            }
+        }
         let top = scroll_top(selected, count)
         let last = if count > top + MAX_ROWS { top + MAX_ROWS } else { count }
         // The gutter lives on the list, so the selection lozenge is inset from
@@ -282,14 +311,33 @@ test "an empty result list leaves only the query field" {
 }
 
 test "height grows with rows and counts one header per kind run" {
-    let rows: Vec<Row> = [
+    // Asserts the behaviour rather than re-deriving the formula, so adding
+    // chrome like the hairline under the field does not make this test fail
+    // for a change it was never meant to police.
+    let one_run: Vec<Row> = [
+        Row { title: "a", subtitle: "", kind: .App },
+        Row { title: "b", subtitle: "", kind: .App },
+        Row { title: "c", subtitle: "", kind: .App },
+    ]
+    let two_runs: Vec<Row> = [
         Row { title: "a", subtitle: "", kind: .App },
         Row { title: "b", subtitle: "", kind: .App },
         Row { title: "c", subtitle: "", kind: .File },
     ]
-    // Two kind runs, so two headers.
-    let want = FIELD_H + 3.0 * ROW_H + 2.0 * HEADER_H + 10.0
-    assert height_for(rows.view_of()) == want
+    // Same row count, one extra section label: exactly one header taller.
+    assert height_for(two_runs.view_of()) == height_for(one_run.view_of()) + HEADER_H
+    // And a row is worth a row.
+    let four: Vec<Row> = [
+        Row { title: "a", subtitle: "", kind: .App },
+        Row { title: "b", subtitle: "", kind: .App },
+        Row { title: "c", subtitle: "", kind: .App },
+        Row { title: "d", subtitle: "", kind: .App },
+    ]
+    assert height_for(four.view_of()) == height_for(one_run.view_of()) + ROW_H
+    // Results make room for the rule under the field; an empty list does not.
+    let none: Vec<Row> = []
+    assert height_for(none.view_of()) == FIELD_H
+    assert height_for(one_run.view_of()) > FIELD_H + 3.0 * ROW_H + HEADER_H
 }
 
 test "selection clamps into range" {
@@ -344,7 +392,7 @@ test "the height never changes with the selection, and always fits what is drawn
             if j == top || rows[j].kind != rows[j - 1u64].kind { headers += 1u64 }
             j += 1u64
         }
-        let drawn = FIELD_H + (last - top).to_f32() * ROW_H + headers.to_f32() * HEADER_H + 10.0
+        let drawn = FIELD_H + DIVIDER_H + GUTTER + (last - top).to_f32() * ROW_H + headers.to_f32() * HEADER_H + LIST_PAD_BOTTOM
         assert fixed >= drawn
         sel += 1u64
     }
