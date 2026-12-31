@@ -102,6 +102,30 @@ priv fn tightness(hay: str, needle: str) -> i64 {
     if score < 0i64 { 0i64 } else { score }
 }
 
+/// How far an application or settings pane sits above a file or folder: one
+/// and a half match tiers.
+///
+/// This is the one bonus allowed to cross a tier, and it earns it. Searching
+/// "mouse" used to return two folders buried in a decompiler's stub tree —
+/// both named exactly `mouse`, both scoring `T_EXACT` — above the Mouse &
+/// Touchpad settings pane, which only prefix-matches. A launcher is used to
+/// launch things far more often than to reach one specific deep path, so a
+/// launchable thing that prefix-matches should beat a stray directory that
+/// happens to be named the query.
+///
+/// It is not absolute: `T_EXACT - T_PREFIX` is 1000, so an exact name match on
+/// a file still beats a *subsequence* match on an app, and frecency (up to 600)
+/// can lift a folder you actually use back above a pane you never open.
+pub const LAUNCHABLE: i64 = 1500i64
+
+priv fn launchable(k: quick.catalog.Kind) -> i64 {
+    match k {
+        .App => LAUNCHABLE
+        .Setting => LAUNCHABLE
+        _ => 0i64
+    }
+}
+
 /// Scores one item against an already-lowercased, already-trimmed query.
 /// `.None` when the query does not match at all.
 ///
@@ -113,7 +137,8 @@ pub fn score(query: str, qmask: u64, it: quick.catalog.Item) -> Option<i64> {
 
     // Kind weight plus the item's own within-tier boost. Both are small
     // relative to the 1000-point tier gap, so neither can cross tiers.
-    let weight = quick.catalog.Kind.weight(it.kind) + it.boost
+    // `launchable` deliberately does cross one; see its comment.
+    let weight = quick.catalog.Kind.weight(it.kind) + it.boost + launchable(it.kind)
     let name = it.name
 
     if name == query { return .Some(T_EXACT + weight) }
@@ -295,10 +320,23 @@ test "the tiers rank exact above prefix above word above initials above substrin
     let c = score("code", m, three) ?? 0i64
     let d = score("code", m, five) ?? 0i64
     let _ = four
-    assert a >= T_EXACT
-    assert b >= T_PREFIX && b < T_EXACT
-    assert c >= T_WORD && c < T_PREFIX
-    assert d >= T_SUBSTR && d < T_INITIALS
+    // Strict ordering is the real invariant, and it holds regardless of what
+    // per-kind bonuses are in play.
+    assert a > b && b > c && c > d
+
+    // Absolute bands hold for a kind carrying no launchable bonus, which is
+    // what pins the tiers to their constants rather than merely to each other.
+    let f1 = quick.catalog.Item.new(.File, "code", "", "/x/code", "")
+    let f2 = quick.catalog.Item.new(.File, "code editor", "", "/x/y", "")
+    let f3 = quick.catalog.Item.new(.File, "visual code", "", "/x/z", "")
+    let f5 = quick.catalog.Item.new(.File, "xcoder", "", "/x/w", "")
+    assert (score("code", m, f1) ?? 0i64) >= T_EXACT
+    let fb = score("code", m, f2) ?? 0i64
+    assert fb >= T_PREFIX && fb < T_EXACT
+    let fc = score("code", m, f3) ?? 0i64
+    assert fc >= T_WORD && fc < T_PREFIX
+    let fd = score("code", m, f5) ?? 0i64
+    assert fd >= T_SUBSTR && fd < T_INITIALS
 }
 
 test "an initialism finds the app a plain fuzzy score would miss" {
@@ -442,4 +480,33 @@ test "a tighter match scores above a sprawling one" {
     let tight = tightness("code", "code")
     let loose = tightness("chromium developer edition", "code")
     assert tight > loose
+}
+
+test "a settings pane that prefix-matches beats a stray folder named exactly the query" {
+    // Regression: searching "mouse" put two folders from a decompiler's stub
+    // tree above the Mouse & Touchpad pane, because both were exact matches.
+    let pane = quick.catalog.Item.new(.Setting, "Mouse & Touchpad", "System Settings", "gnome-control-center mouse", "")
+    let stray = quick.catalog.Item.new(.Folder, "mouse", "/opt/ghidra/docs/stubs/event/mouse", "/opt/ghidra/docs/stubs/event/mouse", "")
+    let m = quick.catalog.mask_of("mouse")
+    assert (score("mouse", m, pane) ?? 0i64) > (score("mouse", m, stray) ?? 0i64)
+}
+
+test "an app still loses to a file whose name matches far better" {
+    // The launchable bonus is one and a half tiers, not a blank cheque: a file
+    // named exactly the query beats an app that only subsequence-matches it.
+    let app = quick.catalog.Item.new(.App, "Remote Desktop", "", "remote", "")
+    let file = quick.catalog.Item.new(.File, "rdp.conf", "/etc/rdp.conf", "/etc/rdp.conf", "")
+    let m = quick.catalog.mask_of("rdp")
+    let app_score = score("rdp", m, app) ?? 0i64
+    let file_score = score("rdp", m, file) ?? 0i64
+    assert app_score > 0i64
+    assert file_score > app_score
+}
+
+test "frecency can lift a folder you use back above a pane you never open" {
+    let pane = quick.catalog.Item.new(.Setting, "Mouse & Touchpad", "", "gnome-control-center mouse", "")
+    let mine = quick.catalog.Item.new(.Folder, "mouse", "/home/x/mouse", "/home/x/mouse", "")
+    mine.boost = quick.frecency.MAX_BONUS
+    let m = quick.catalog.mask_of("mouse")
+    assert (score("mouse", m, mine) ?? 0i64) > (score("mouse", m, pane) ?? 0i64)
 }

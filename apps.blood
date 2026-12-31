@@ -85,6 +85,21 @@ priv fn index_of(list: [str], want: str) -> u64 {
     std.u64.MAX
 }
 
+/// Whether `want` is one of the `;`-separated entries of `list`.
+///
+/// Compares whole entries rather than using `contains`, so `Settings` does not
+/// match `HardwareSettings` and `X-GNOME-DevicesSettings`.
+pub fn category_listed(list: str, want: str) -> bool {
+    if list.is_empty() { return false }
+    let parts = list.split(";")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if std.text.eq_ignore_ascii_case(parts[i].trim(), want) { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// Whether any of `desktops` appears in the `;`-separated `list`.
 priv fn lists_any(list: str, desktops: [str]) -> bool {
     let i: u64 = 0u64
@@ -120,6 +135,7 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
     let wm_class = ""
     let only_show = ""
     let not_show = ""
+    let categories = ""
     let terminal = false
     let no_display = false
     let hidden = false
@@ -158,6 +174,7 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
             "TryExec" => try_exec = value.clone()
             "Keywords" => if tag.is_empty() { keywords = value.replace(";", " ") }
             "StartupWMClass" => wm_class = value.clone()
+            "Categories" => categories = value.clone()
             "OnlyShowIn" => only_show = value.clone()
             "NotShowIn" => not_show = value.clone()
             "Terminal" => terminal = value == "true"
@@ -168,7 +185,15 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
     }
 
     if kind != "Application" { return .None }
-    if no_display || hidden { return .None }
+    if hidden { return .None }
+    // Every GNOME settings pane is `NoDisplay=true`, because it belongs inside
+    // Settings rather than the app grid. Honoring that literally makes "mouse",
+    // "wifi" and "display" find nothing, when reaching a settings pane is one
+    // of the things a launcher is most used for — Spotlight surfaces them too.
+    // So the flag is overridden for panes and only for panes, which the
+    // `X-GNOME-Settings-Panel` category identifies exactly.
+    let is_panel = category_listed(categories, "X-GNOME-Settings-Panel")
+    if no_display && !is_panel { return .None }
     if !only_show.is_empty() && !lists_any(only_show, desktops) { return .None }
     if !not_show.is_empty() && lists_any(not_show, desktops) { return .None }
 
@@ -178,9 +203,13 @@ pub fn parse_entry(text: str, locales: [str], desktops: [str]) -> Option<quick.a
     let command = strip_field_codes(exec)
     if command.is_empty() { return .None }
 
-    let subtitle = if !comment.is_empty() { comment } else { generic }
+    // Panes carry no Comment, so without this their row would have a blank
+    // right-hand side and no hint of where the setting lives.
+    let fallback = if is_panel { "System Settings" } else { "" }
+    let subtitle = if !comment.is_empty() { comment } else if !generic.is_empty() { generic } else { fallback.clone() }
     let extra = "${keywords} ${wm_class}".trim()
-    let item = quick.catalog.Item.new(.App, move title, move subtitle, move command, extra)
+    let item_kind = if is_panel { quick.catalog.Kind.Setting } else { quick.catalog.Kind.App }
+    let item = quick.catalog.Item.new(item_kind, move title, move subtitle, move command, extra)
     item.terminal = terminal
     .Some(quick.apps.Parsed { item, try_exec })
 }
@@ -312,6 +341,60 @@ test "a localized name wins when its locale is preferred" {
         return
     }
     assert p.item.title == "Feuerfuchs"
+}
+
+priv const MOUSE_PANEL: str = """
+[Desktop Entry]
+Type=Application
+Name=Mouse & Touchpad
+Exec=gnome-control-center mouse
+NoDisplay=true
+Categories=GNOME;GTK;Settings;HardwareSettings;X-GNOME-Settings-Panel;
+OnlyShowIn=GNOME;Unity;
+Keywords=Trackpad;Pointer;Click;Scroll;
+"""
+
+test "a settings pane survives NoDisplay and is tagged as a setting" {
+    // Every GNOME pane is NoDisplay, so honoring the flag literally made
+    // "mouse" and "wifi" return nothing but stray file paths.
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let .Some(p) = parse_entry(MOUSE_PANEL, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.title == "Mouse & Touchpad"
+    assert p.item.kind is .Setting
+    assert p.item.action == "gnome-control-center mouse"
+    assert p.item.subtitle == "System Settings"
+    // Its keywords still search, so "trackpad" finds it too.
+    assert p.item.extra.contains("trackpad")
+}
+
+test "NoDisplay still hides everything that is not a settings pane" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    // Same entry without the panel category stays hidden.
+    let plain = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\nCategories=GNOME;Settings;\n"
+    assert parse_entry(plain, locales.view_of(), desktops.view_of()) is .None
+}
+
+test "a category match is whole-entry, not substring" {
+    assert category_listed("GNOME;X-GNOME-Settings-Panel;", "X-GNOME-Settings-Panel")
+    // 'HardwareSettings' must not satisfy a request for 'Settings'.
+    assert !category_listed("HardwareSettings;X-GNOME-DevicesSettings;", "Settings")
+    assert category_listed("A;Settings;B", "Settings")
+    assert !category_listed("", "Settings")
+}
+
+test "a normal app is still a normal app" {
+    let locales: Vec<str> = []
+    let desktops: Vec<str> = ["GNOME"]
+    let .Some(p) = parse_entry(FIREFOX, locales.view_of(), desktops.view_of()) else {
+        assert false
+        return
+    }
+    assert p.item.kind is .App
 }
 
 test "entries a launcher must not show are rejected" {

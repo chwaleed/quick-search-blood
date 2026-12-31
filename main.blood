@@ -67,6 +67,12 @@ struct State {
     /// away" from "we just stole focus from ourselves". The loop re-asks X11
     /// what is actually active before hiding anything.
     focus_lost: bool = false
+    /// What you have launched before, decayed by age. Applied to every item's
+    /// `boost`, so ranking reads it as a plain integer and never touches a map.
+    frec: quick.frecency.Store = quick.frecency.Store.new()
+    /// Wall clock sampled when the panel is shown, so `refresh` stays free of
+    /// the clock service and remains testable.
+    now_ns: i64 = 0i64
 }
 
 /// How many paths the file index holds. A real home directory overruns any
@@ -76,6 +82,81 @@ struct State {
 const MAX_FILES: u64 = 300000u64
 
 priv const SYNTHETIC: u64 = std.u64.MAX
+
+/// How many previously-launched things an empty panel offers.
+const MAX_RECENTS: u64 = 6u64
+
+priv fn kind_listed(seen: [quick.catalog.Kind], k: quick.catalog.Kind) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i] == k { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Rewrites every item's within-tier boost from the frecency store, so ranking
+/// reads one integer per item instead of hashing a key per keystroke.
+fn apply_boosts(mut items: Vec<quick.catalog.Item>, frec: quick.frecency.Store, now_ns: i64) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let key = items[i].action.clone()
+        items[i].boost = frec.bonus_for(key, now_ns)
+        i += 1u64
+    }
+}
+
+/// Offers what you launch most when the query is empty, so the panel is useful
+/// the instant it opens instead of being a blank box.
+///
+/// Spotlight shows nothing here. Every launcher people describe as fast shows
+/// recents, because the overwhelmingly common action is reopening something you
+/// already use.
+///
+/// Reads `Item.boost`, not the frecency map: the boost already *is* the decayed
+/// weight, so this is an integer compare across the index rather than one hash
+/// lookup per path.
+fn fill_recents(mut s: State) {
+    let best: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        let b = s.items[i].boost
+        if b > 0i64 {
+            let pos = best.len()
+            let j: u64 = 0u64
+            while j < best.len() {
+                if b > s.items[best[j]].boost {
+                    pos = j
+                    break
+                }
+                j += 1u64
+            }
+            if pos < MAX_RECENTS {
+                best.push(i)
+                let k = best.len() - 1u64
+                while k > pos {
+                    best[k] = best[k - 1u64]
+                    k -= 1u64
+                }
+                best[pos] = i
+                while best.len() > MAX_RECENTS { let _ = best.pop() ?? 0u64 }
+            }
+        }
+        i += 1u64
+    }
+
+    let r: u64 = 0u64
+    while r < best.len() {
+        let ix = best[r]
+        s.rows.push(quick.panel.Row {
+            title: s.items[ix].title.clone()
+            subtitle: s.items[ix].subtitle.clone()
+            kind: s.items[ix].kind
+        })
+        s.picks.push(ix)
+        r += 1u64
+    }
+}
 
 /// Rebuilds the result list for the current query.
 ///
@@ -92,6 +173,7 @@ fn refresh(mut s: State) {
         // next keystroke narrow from a stale set.
         s.last_query = ""
         s.last_hits = []
+        fill_recents(mut s)
         return
     }
 
@@ -120,19 +202,41 @@ fn refresh(mut s: State) {
     s.last_query = q.clone()
     s.last_hits = move candidates
 
+    // Group by category, the way Spotlight does. A kind's position is set by
+    // its best result and the rank order inside a kind is untouched, so the
+    // overall winner still leads the list.
+    //
+    // Without this the headers interleave — SETTINGS, FOLDERS, FILES, SETTINGS
+    // again — which reads as noise even though the ranking underneath is right.
+    let order: Vec<quick.catalog.Kind> = []
     let i: u64 = 0u64
     while i < scored.len() {
         let ix = scored[i].index
         if ix < s.items.len() {
-            let it = s.items[ix]
-            s.rows.push(quick.panel.Row {
-                title: it.title.clone()
-                subtitle: it.subtitle.clone()
-                kind: it.kind
-            })
-            s.picks.push(ix)
+            let k = s.items[ix].kind
+            if !kind_listed(order.view_of(), k) { order.push(k) }
         }
         i += 1u64
+    }
+
+    let g: u64 = 0u64
+    while g < order.len() {
+        let want = order[g]
+        let j: u64 = 0u64
+        while j < scored.len() {
+            let ix = scored[j].index
+            if ix < s.items.len() && s.items[ix].kind == want {
+                let it = s.items[ix]
+                s.rows.push(quick.panel.Row {
+                    title: it.title.clone()
+                    subtitle: it.subtitle.clone()
+                    kind: it.kind
+                })
+                s.picks.push(ix)
+            }
+            j += 1u64
+        }
+        g += 1u64
     }
 
     s.rows.push(quick.panel.Row {
@@ -221,20 +325,25 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Acts on the selected row. Runs in the daemon loop because it spawns.
-fn activate(s: State) needs { std.sys.Process, std.sys.Env } {
-    if s.selected >= s.rows.len() { return }
+/// Launches the selected row. Returns the frecency key to credit, or `""` when
+/// nothing lasting happened — a calculator row, a web search, or no selection.
+/// Only real items are learned from: crediting the web fallback would teach the
+/// launcher to prefer it, which is the opposite of what it is for.
+fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
+    if s.selected >= s.rows.len() { return "" }
     let kind = s.rows[s.selected].kind
-    if kind is .Calc { return }
+    if kind is .Calc { return "" }
     if kind is .Web {
         // `exec.plan` turns a `.Web` item's action into a search URL, so the
         // raw query is what goes in.
         let web = quick.catalog.Item.new(.Web, "web", "", s.query.trim().clone(), "")
         let _ = try { quick.exec.launch(web)? } catch { std.sys.IoError { .. } => () }
-        return
+        return ""
     }
     let ix = s.picks[s.selected]
-    if ix == SYNTHETIC || ix >= s.items.len() { return }
+    if ix == SYNTHETIC || ix >= s.items.len() { return "" }
     let _ = try { quick.exec.launch(s.items[ix])? } catch { std.sys.IoError { .. } => () }
+    s.items[ix].action.clone()
 }
 
 /// Centers the panel horizontally and puts its top edge at 22% of screen
@@ -253,7 +362,7 @@ fn place(wid: u64) needs { quick.X11 } {
 /// Runs the resident daemon: builds the index, opens the hidden panel, and
 /// toggles it on SIGUSR1.
 fn run_daemon() -> u8
-    needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, quick.X11 }
+    needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, quick.X11 }
     fails { std.sys.IoError }
 {
     let watcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
@@ -282,7 +391,10 @@ fn run_daemon() -> u8
             fi += 1u64
         }
     }
-    std.sys.Stdio.eprintln("quick: indexed ${app_count} applications, ${state.items.len() - app_count} paths")
+    state.frec = quick.frecency.load()
+    state.now_ns = std.time.wall_ns()
+    apply_boosts(mut state.items, state.frec, state.now_ns)
+    std.sys.Stdio.eprintln("quick: indexed ${app_count} applications, ${state.items.len() - app_count} paths, ${state.frec.len()} remembered")
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -323,7 +435,22 @@ fn run_daemon() -> u8
 
         if state.launch {
             state.launch = false
-            activate(state)
+            let key = activate(state)
+            if !key.is_empty() {
+                let now = std.time.wall_ns()
+                state.frec.record(key, now)
+                // Written through on every launch. The file is a few hundred
+                // bytes, and a launcher that forgets what you did because it
+                // was killed rather than closed is worse than a tiny write.
+                try { quick.frecency.save(state.frec, now)? } catch {
+                    // Ranking still works from the in-memory store, so this is
+                    // not fatal — but saying so beats silently forgetting
+                    // everything the next time the daemon restarts.
+                    std.sys.IoError { .. } =>
+                        std.sys.Stdio.eprintln("quick: could not write ${quick.frecency.path()}; history will not survive a restart")
+                }
+                apply_boosts(mut state.items, state.frec, now)
+            }
             state.visible = false
             state.query = ""
             refresh(mut state)
@@ -342,6 +469,10 @@ fn run_daemon() -> u8
             state.focus_lost = false
             if state.visible {
                 state.query = ""
+                // Re-decay on every show: a panel opened a week later must
+                // rank by what is current then, not by what was hot at login.
+                state.now_ns = std.time.wall_ns()
+                apply_boosts(mut state.items, state.frec, state.now_ns)
                 refresh(mut state)
             }
         }
@@ -369,9 +500,13 @@ priv fn read_pid() -> u64 needs { std.sys.Env, std.sys.Fs } {
     std.num.parse_u64(text.trim()) ?? 0u64
 }
 
-priv fn write_pid() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let _ = try { std.sys.write_text(pid_path(), "${std.sys.Process.pid()}\n")? } catch {
-        std.sys.IoError { .. } => ()
+priv fn write_pid() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { std.sys.write_text(pid_path(), "${std.sys.Process.pid()}\n")? } catch {
+        // Without a pidfile `quick toggle` cannot find us, so the hotkey stops
+        // working. The daemon still runs and can be signalled by hand, so this
+        // reports rather than exits.
+        std.sys.IoError { .. } =>
+            std.sys.Stdio.eprintln("quick: could not write ${pid_path()}; 'quick toggle' will not find this daemon")
     }
 }
 
@@ -433,10 +568,61 @@ test "an expression is pinned above the web fallback" {
     assert s.rows[s.rows.len() - 1u64].kind is .Web
 }
 
-test "an empty query shows nothing at all" {
+test "an empty query with no history shows nothing at all" {
     let s = State { query: "   " }
     refresh(mut s)
     assert s.rows.len() == 0u64
+}
+
+test "an empty query offers what has been launched before, most used first" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Never", "", "never", ""))
+    s.items.push(quick.catalog.Item.new(.App, "Sometimes", "", "sometimes", ""))
+    s.items.push(quick.catalog.Item.new(.App, "Often", "", "often", ""))
+    s.frec.record("sometimes", 0i64)
+    s.frec.record("often", 0i64)
+    s.frec.record("often", 0i64)
+    s.frec.record("often", 0i64)
+    apply_boosts(mut s.items, s.frec, 0i64)
+
+    s.query = ""
+    refresh(mut s)
+    // Only launched things appear, and the most-launched leads.
+    assert s.rows.len() == 2u64
+    assert s.rows[0].title == "Often"
+    assert s.rows[1].title == "Sometimes"
+    // No calculator or web row on an empty query.
+    assert !(s.rows[0].kind is .Web)
+}
+
+test "recents are capped so the panel cannot grow without bound" {
+    let s = State {}
+    let i: u64 = 0u64
+    while i < MAX_RECENTS + 4u64 {
+        let name = "app${i}"
+        s.items.push(quick.catalog.Item.new(.App, name.clone(), "", name.clone(), ""))
+        s.frec.record(name, 0i64)
+        i += 1u64
+    }
+    apply_boosts(mut s.items, s.frec, 0i64)
+    s.query = ""
+    refresh(mut s)
+    assert s.rows.len() == MAX_RECENTS
+}
+
+test "frecency reorders within a tier but never across one" {
+    // Both match as a prefix, so they sit in the same tier and history decides.
+    let a = quick.catalog.Item.new(.App, "Firefox", "", "firefox", "")
+    let b = quick.catalog.Item.new(.App, "Finder", "", "finder", "")
+    b.boost = quick.frecency.MAX_BONUS
+    let weak = quick.rank.score("fi", quick.catalog.mask_of("fi"), a) ?? 0i64
+    let strong = quick.rank.score("fi", quick.catalog.mask_of("fi"), b) ?? 0i64
+    assert strong > weak
+
+    // An exact name match outranks any amount of history on a weaker match.
+    let exact = quick.catalog.Item.new(.App, "Fi", "", "fi", "")
+    let exact_score = quick.rank.score("fi", quick.catalog.mask_of("fi"), exact) ?? 0i64
+    assert exact_score > strong
 }
 
 test "typing after the query is cleared still searches everything" {
@@ -500,4 +686,29 @@ test "activating does nothing when there is no selection" {
     let cmds = ui.Cmds.new<Msg>()
     update(mut s, .Activate, mut cmds)
     assert !s.launch
+}
+
+test "results group by category without disturbing rank order" {
+    // Regression: headers interleaved as SETTINGS, FOLDERS, FILES, SETTINGS,
+    // because a header is emitted whenever the kind changes between rows.
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.Setting, "Mouse & Touchpad", "", "gcc mouse", ""))
+    s.items.push(quick.catalog.Item.new(.Folder, "mouse", "/opt/a/mouse", "/opt/a/mouse", ""))
+    s.items.push(quick.catalog.Item.new(.Folder, "mouse", "/opt/b/mouse", "/opt/b/mouse", ""))
+    s.items.push(quick.catalog.Item.new(.Setting, "Mouse Keys", "", "gcc mousekeys", ""))
+    s.query = "mouse"
+    refresh(mut s)
+
+    // Every row of a kind is contiguous, so each header appears exactly once.
+    let seen: Vec<quick.catalog.Kind> = []
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if i == 0u64 || s.rows[i].kind != s.rows[i - 1u64].kind {
+            assert !kind_listed(seen.view_of(), s.rows[i].kind)
+            seen.push(s.rows[i].kind)
+        }
+        i += 1u64
+    }
+    // The overall winner still leads: a settings pane outranks a stray folder.
+    assert s.rows[0].kind is .Setting
 }
