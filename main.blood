@@ -282,7 +282,7 @@ fn refresh(mut s: State) {
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "quick", ui.app.WindowSpec {
         kind: ui.app.WindowKind.FloatingPanel {
-            size: ui.Size { w: quick.panel.WIDTH, h: quick.panel.height_for(s.rows.view_of()) }
+            size: ui.Size { w: quick.panel.WIDTH, h: quick.panel.height_for(s.rows.view_of(), s.selected) }
             focus: ui.PanelFocus.Activating
             visible: s.visible
         }
