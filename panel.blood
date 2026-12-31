@@ -9,6 +9,10 @@ namespace quick.panel
 /// Every run of text in the panel uses this face, so the query, the section
 /// labels, the titles and the subtitles are one family at different sizes
 /// rather than whatever each call site happened to ask for.
+///
+/// The one exception is the matched run of a title, which is `FACE_SEMIBOLD`
+/// because the palette has no value left to distinguish it with; see
+/// `title_hit`.
 priv const FACE: u8 = 0u8
 
 pub const WIDTH: f32 = 720.0
@@ -52,6 +56,37 @@ pub struct Row {
     pub title: str
     pub subtitle: str
     pub kind: quick.catalog.Kind
+    /// The matched byte run inside `title`, straight from `rank.Scored`.
+    /// Defaulted so a caller with nothing to highlight — and every `Row`
+    /// literal written before highlighting existed — stays a one-liner.
+    /// `hit_len == 0` means "draw the title as one run".
+    pub hit_at: u64 = 0u64
+    pub hit_len: u64 = 0u64
+}
+
+/// Splits `title` into (before, matched, after) at the run `rank` reported.
+///
+/// Total by construction: this runs on every visible row on every keystroke,
+/// and a trap here takes the whole daemon down rather than drawing one row
+/// badly. So an out-of-range `at`, a `len` running past the end, and a `len`
+/// so large that `at + len` would wrap all degrade to "no highlight" or a
+/// clamped run instead of faulting.
+///
+/// The run is widened OUTWARD to character boundaries, never cut where it
+/// lands: `title[a..b]` traps on a UTF-8 boundary, and `rank` matches on bytes,
+/// so the first accented filename would otherwise be the last thing the panel
+/// ever drew. Widening can only ever highlight one more character than matched,
+/// which is invisible next to crashing.
+pub fn split_hit(title: str, at: u64, len: u64) -> (str, str, str) {
+    let n = title.len()
+    if len == 0u64 || at >= n { return (title.clone(), "", "") }
+    // Clamp by subtraction: `at + len` wraps for a bogus length.
+    let end = if len >= n - at { n } else { at + len }
+    let start = title.floor_char_boundary(at)
+    while end < n && !title.is_char_boundary(end) { end += 1u64 }
+    let before = if start > 0u64 { title[0u64..start].clone() } else { "" }
+    let after = if end < n { title[end..n].clone() } else { "" }
+    (before, title[start..end].clone(), after)
 }
 
 /// Section label for a kind, matching Spotlight's grouping.
@@ -216,6 +251,25 @@ pub fn render<Msg>(
         color: .Some(ink(0xFFFFFF))            // 6.07:1 on the selection fill
         font: ui.Font.sized(15.0, FACE)
     })
+    // The matched run, on BOTH kinds of row. WEIGHT, not colour.
+    //
+    // The first attempt lit the match pure white and left the surround at
+    // #F2F2F7 (unselected) or dimmed it to 85% white (selected). Measured, that
+    // is 1.12:1 and 1.14:1 respectively — the renderer blends in linear space,
+    // see `divider_style` — so neither row showed any highlight at all; the
+    // 4.83:1 the dim tint does clear is against the FILL, which answers "is the
+    // title still legible", not "can you see the match". Ink alone cannot carry
+    // this: the title is already at the top of the panel's range, so there is
+    // no brighter value left to promote the match to.
+    //
+    // A heavier face has the contrast the palette does not, which is also how
+    // every launcher with this feature draws it. `text_linux.c` resolves face
+    // slot 2 through Fontconfig at `FC_WEIGHT_SEMIBOLD` at init, so this is a
+    // real face here and not a silent fall back to regular.
+    let title_hit = v.style(ui.Style {
+        color: .Some(ink(0xFFFFFF))
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
     let sub_style = v.style(ui.Style {
         color: .Some(ink(0x98989D))            // 5.93:1
         font: ui.Font.sized(13.0, FACE)
@@ -296,7 +350,26 @@ pub fn render<Msg>(
                 }
                 v.row_ix(i, box) { mut v =>
                     v.on_click(on_pick(i))
-                    v.text("t", r.title, if chosen { title_sel } else { title_style })
+                    let hit = split_hit(r.title, r.hit_at, r.hit_len)
+                    if hit.1.is_empty() {
+                        v.text("t", r.title, if chosen { title_sel } else { title_style })
+                    } else {
+                        // The three runs go inside a nested row because the
+                        // ROW is SpaceBetween: as loose children they would be
+                        // spread across the full width along with the
+                        // subtitle, and the subtitle would stop being
+                        // right-aligned. Hug so the nested row claims only the
+                        // title's width and the slack stays where it was.
+                        v.row("tw", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: ui.Align.Center }) { mut v =>
+                            // The surround is exactly the ink the unhighlighted
+                            // path uses, so a match adds weight to one run and
+                            // changes nothing else about the row.
+                            let rest = if chosen { title_sel } else { title_style }
+                            v.text("a", hit.0, rest)
+                            v.text("b", hit.1, title_hit)
+                            v.text("c", hit.2, rest)
+                        }
+                    }
                     v.text("s", elide(r.subtitle, SUB_CAP), if chosen { sub_sel } else { sub_style })
                 }
                 i += 1u64
@@ -409,6 +482,105 @@ test "a long path keeps its tail, cut at a separator" {
     // Short enough already: returned untouched, with no ellipsis.
     assert elide("/h/x.md", SUB_CAP) == "/h/x.md"
     assert elide("", SUB_CAP) == ""
+}
+
+test "a matched run splits the title into three parts that rebuild it" {
+    let hit = split_hit("Firefox", 0u64, 3u64)
+    assert hit.0 == ""
+    assert hit.1 == "Fir"
+    assert hit.2 == "efox"
+    // Whatever the split, the parts are the title and nothing but the title.
+    assert "${hit.0}${hit.1}${hit.2}" == "Firefox"
+
+    let mid = split_hit("Visual Studio Code", 7u64, 6u64)
+    assert mid.1 == "Studio"
+    assert "${mid.0}${mid.1}${mid.2}" == "Visual Studio Code"
+}
+
+test "no run to highlight leaves the title whole" {
+    // `hit_len == 0` is how rank says "an initialism or subsequence matched,
+    // which would scatter a dozen one-byte runs" — the row draws as one piece.
+    let none = split_hit("Firefox", 0u64, 0u64)
+    assert none.0 == "Firefox"
+    assert none.1 == ""
+    assert none.2 == ""
+}
+
+test "split_hit never traps on a range the title cannot hold" {
+    // rank measures its offsets against a lowercased match target, so any drift
+    // between that and the drawn title arrives here as garbage. None of these
+    // may fault, and none may lose the title.
+    let past = split_hit("abc", 9u64, 2u64)
+    assert past.0 == "abc"
+    assert past.1 == ""
+
+    // A length running off the end highlights to the end rather than past it.
+    let over = split_hit("abc", 1u64, 99u64)
+    assert "${over.0}${over.1}${over.2}" == "abc"
+    assert over.1 == "bc"
+
+    // A length large enough that `at + len` would wrap a u64.
+    let wrap = split_hit("abc", 1u64, std.u64.MAX)
+    assert "${wrap.0}${wrap.1}${wrap.2}" == "abc"
+    assert wrap.1 == "bc"
+
+    // Empty title, with and without a run.
+    assert split_hit("", 0u64, 3u64).0 == ""
+    assert split_hit("", 0u64, 0u64).1 == ""
+}
+
+test "split_hit is total over every offset and length of a UTF-8 title" {
+    // "Total by construction" is the claim the four cases above sample; this
+    // sweeps it. `rank` measures offsets against a lowercased match target, so
+    // any drift lands here as an arbitrary pair, and a trap takes the daemon
+    // down rather than drawing one row badly.
+    let titles: Vec<str> = ["", "a", "é", "Café Münchén.pdf", "🙂🙂", "日本語テキスト"]
+    let seen: u64 = 0u64
+    let t: u64 = 0u64
+    while t < titles.len() {
+        let s = titles[t]
+        let n = s.len()
+        let at: u64 = 0u64
+        while at <= n + 2u64 {
+            let len: u64 = 0u64
+            while len <= n + 2u64 {
+                let p = split_hit(s, at, len)
+                assert "${p.0}${p.1}${p.2}" == s
+                seen += 1u64
+                len += 1u64
+            }
+            // The lengths that would wrap `at + len`.
+            let big = split_hit(s, at, std.u64.MAX)
+            assert "${big.0}${big.1}${big.2}" == s
+            seen += 1u64
+            at += 1u64
+        }
+        let far = split_hit(s, std.u64.MAX, std.u64.MAX)
+        assert "${far.0}${far.1}${far.2}" == s
+        seen += 1u64
+        t += 1u64
+    }
+    // Unconditional, and not bookkeeping: a sweep whose bounds collapse passes
+    // every assertion inside it by checking nothing.
+    assert seen == 1306u64
+}
+
+test "highlighting never splits a multi-byte character" {
+    // The accented filename that would have taken the daemon down: `rank`
+    // matches bytes, so a run can start or end inside a character, and slicing
+    // there traps.
+    let s = "Café Münchén.pdf"
+    // "é" is two bytes at offset 3; this run ends inside it.
+    let cut = split_hit(s, 0u64, 4u64)
+    assert "${cut.0}${cut.1}${cut.2}" == s
+    // Widened outward, so the whole character is highlighted.
+    assert cut.1 == "Café"
+
+    // And a run STARTING inside a character picks up its lead byte.
+    let inside = split_hit(s, 4u64, 2u64)
+    assert "${inside.0}${inside.1}${inside.2}" == s
+    assert inside.0 == "Caf"
+    assert inside.1.starts_with("é")
 }
 
 test "eliding never splits a multi-byte character" {

@@ -359,15 +359,44 @@ priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Sc
 /// 7.8 ms budget, and handing the scores over brought it to 4.18 with
 /// bit-identical output.
 pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<Scored> {
+    let (out, _) = matching_from(query, items, 0u64, std.u64.MAX)
+    out
+}
+
+/// Scans `items[from..]` until `budget` items have been examined.
+/// Returns the matches found in that window and the index to resume at,
+/// which is `items.len()` when the scan is complete.
+///
+/// This exists so a keystroke can be *abandoned*. At the 300k cap a whole-index
+/// scan is a visible stall on the keystroke thread, and a superseded keystroke
+/// still paid for the scan nobody wanted. Slicing lets the daemon check for a
+/// newer keystroke between windows and drop the rest of the work.
+///
+/// Concatenating the windows of a complete slice-by-slice walk yields exactly
+/// what `matching_all` yields, in the same order: the windows partition
+/// `items` and nothing here depends on what a previous window saw.
+///
+/// `budget == 0` is a **no-op**: it examines nothing and hands `from` straight
+/// back, so a caller that passes 0 never finishes. The alternative — forcing
+/// one item through — would make "pause this scan" impossible to express, and a
+/// pause is the whole point. An already-complete scan and an empty query still
+/// report `items.len()`, because neither has anything left to examine.
+pub fn matching_from(query: str, items: [quick.catalog.Item], from: u64, budget: u64) -> (Vec<Scored>, u64) {
     let out: Vec<Scored> = []
+    // A `from` past the end is already complete; clamping rather than trapping
+    // means the caller can hand back the resume index of a catalog that shrank
+    // under it between slices.
+    if from >= items.len() { return (out, items.len()) }
     let q = Query.of(query)
-    if q.tokens.is_empty() { return out }
-    let i: u64 = 0u64
-    while i < items.len() {
+    if q.tokens.is_empty() { return (out, items.len()) }
+    let i = from
+    let seen: u64 = 0u64
+    while i < items.len() && seen < budget {
         if Scored.of(q, i, items[i]) is .Some(s) { out.push(s) }
         i += 1u64
+        seen += 1u64
     }
-    out
+    (out, i)
 }
 
 /// The same, restricted to `prev`.
@@ -377,18 +406,31 @@ pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<Scored> {
 /// a string then neither is `q + c`. Callers must use `matching_all` for
 /// backspace, paste, or any edit that is not an append — see `is_append`.
 pub fn matching_within(query: str, items: [quick.catalog.Item], prev: [u64]) -> Vec<Scored> {
+    let (out, _) = matching_within_from(query, items, prev, 0u64, std.u64.MAX)
+    out
+}
+
+/// The same budgeted scan, narrowing within a previous candidate set.
+///
+/// `from` and the returned resume index count positions in **`prev`**, not in
+/// `items`: `prev` is what is being walked, so the scan is complete at
+/// `prev.len()`. Budget 0 is the same documented no-op as in `matching_from`.
+pub fn matching_within_from(query: str, items: [quick.catalog.Item], prev: [u64], from: u64, budget: u64) -> (Vec<Scored>, u64) {
     let out: Vec<Scored> = []
+    if from >= prev.len() { return (out, prev.len()) }
     let q = Query.of(query)
-    if q.tokens.is_empty() { return out }
-    let i: u64 = 0u64
-    while i < prev.len() {
+    if q.tokens.is_empty() { return (out, prev.len()) }
+    let i = from
+    let seen: u64 = 0u64
+    while i < prev.len() && seen < budget {
         let ix = prev[i]
         if ix < items.len() {
             if Scored.of(q, ix, items[ix]) is .Some(s) { out.push(s) }
         }
         i += 1u64
+        seen += 1u64
     }
-    out
+    (out, i)
 }
 
 /// The bare indices of a candidate set, for the caller's narrowing state.
@@ -506,6 +548,71 @@ priv fn fixture() -> Vec<quick.catalog.Item> {
         quick.catalog.Item.new(.File, "report.pdf", "/home/x/report.pdf", "/home/x/report.pdf", ""),
         quick.catalog.Item.new(.Command, "ffmpeg", "/usr/bin/ffmpeg", "ffmpeg", ""),
     ]
+}
+
+/// A catalog with the shape of a real index: a few apps and panes among a long
+/// tail of files and folders, big enough that a small budget crosses hundreds
+/// of slices and that matches land in the middle of a window as well as on its
+/// edges.
+priv fn big_fixture() -> Vec<quick.catalog.Item> {
+    let out = fixture()
+    out.push(quick.catalog.Item.new(.Setting, "Wi-Fi", "System Settings", "gnome-control-center wifi", "Network Wireless Hotspot"))
+    out.push(quick.catalog.Item.new(.Setting, "Mouse & Touchpad", "System Settings", "gnome-control-center mouse", "Pointer"))
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let n = ""
+        std.text.push_u64(mut n, i)
+        out.push(quick.catalog.Item.new(.File, "report-${n}.pdf", "/home/x/docs/report-${n}.pdf", "/home/x/docs/report-${n}.pdf", ""))
+        out.push(quick.catalog.Item.new(.Folder, "project ${n}", "/home/x/src/project ${n}", "/home/x/src/project ${n}", ""))
+        i += 1u64
+    }
+    out
+}
+
+/// Drives `matching_from` to completion in `budget`-sized slices, concatenating
+/// what each window found. Stops if a window fails to advance, so a scan that
+/// stalls shows up as a short result rather than as a hung test.
+priv fn sliced(query: str, items: [quick.catalog.Item], budget: u64) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    let at: u64 = 0u64
+    while at < items.len() {
+        let (part, next) = matching_from(query, items, at, budget)
+        let i: u64 = 0u64
+        while i < part.len() {
+            out.push(part[i])
+            i += 1u64
+        }
+        if next <= at { break }
+        at = next
+    }
+    out
+}
+
+/// The same, for the narrowing scan.
+priv fn sliced_within(query: str, items: [quick.catalog.Item], prev: [u64], budget: u64) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    let at: u64 = 0u64
+    while at < prev.len() {
+        let (part, next) = matching_within_from(query, items, prev, at, budget)
+        let i: u64 = 0u64
+        while i < part.len() {
+            out.push(part[i])
+            i += 1u64
+        }
+        if next <= at { break }
+        at = next
+    }
+    out
+}
+
+priv fn same_hits(a: Vec<Scored>, b: Vec<Scored>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
 }
 
 priv fn titles(r: Vec<Scored>, items: [quick.catalog.Item]) -> Vec<str> {
@@ -949,4 +1056,98 @@ test "the real Wi-Fi pane wins over the files that used to bury it" {
     // And by what it does, not only what it is called.
     assert (score("hotspot", quick.catalog.mask_of("hotspot"), pane) ?? 0i64) >= T_WORD
     assert (score("wireless", quick.catalog.mask_of("wireless"), pane) ?? 0i64) >= T_WORD
+}
+
+test "a budgeted scan in slices finds exactly what one unbudgeted scan finds" {
+    // The property the whole resumable scan rests on: where the windows fall
+    // must not change the answer, or a cancelled-and-resumed keystroke would
+    // show a different list from an uninterrupted one.
+    let items = big_fixture()
+    let queries: Vec<str> = ["e", "report", "pro", "wifi", "report 7", "zzzz"]
+    let budgets: Vec<u64> = [1u64, 2u64, 7u64, 64u64, 401u64, 999999u64]
+    let checked: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < queries.len() {
+        let whole = matching_all(queries[qi], items.view_of())
+        let bi: u64 = 0u64
+        while bi < budgets.len() {
+            assert same_hits(sliced(queries[qi], items.view_of(), budgets[bi]), whole)
+            checked += 1u64
+            bi += 1u64
+        }
+        qi += 1u64
+    }
+    // Without this the loops could run zero times and prove nothing.
+    assert checked == 36u64
+    // And the fixture must actually exercise the slicing: a query matching
+    // fewer items than the smallest budget would make every budget equivalent.
+    assert matching_all("e", items.view_of()).len() > 64u64
+}
+
+test "a budgeted narrowing scan finds exactly what one unbudgeted narrowing finds" {
+    let items = big_fixture()
+    let prev = indices(matching_all("pro", items.view_of()).view_of())
+    assert prev.len() > 64u64
+    let whole = matching_within("proj", items.view_of(), prev.view_of())
+    assert whole.len() > 0u64
+    let budgets: Vec<u64> = [1u64, 3u64, 50u64, 999999u64]
+    let bi: u64 = 0u64
+    while bi < budgets.len() {
+        assert same_hits(sliced_within("proj", items.view_of(), prev.view_of(), budgets[bi]), whole)
+        bi += 1u64
+    }
+}
+
+test "a slice reports where to resume and reports completion once" {
+    let items = big_fixture()
+    let (first, next) = matching_from("e", items.view_of(), 0u64, 10u64)
+    assert next == 10u64
+    assert first.len() <= 10u64
+    // The last window ends exactly at the catalog length, never past it.
+    let (_, end) = matching_from("e", items.view_of(), items.len() - 3u64, 10u64)
+    assert end == items.len()
+    // A budget wider than the catalog completes in one window.
+    let (_, one_shot) = matching_from("e", items.view_of(), 0u64, 999999u64)
+    assert one_shot == items.len()
+}
+
+test "budget zero is a no-op that makes no progress" {
+    // Documented contract: a zero budget examines nothing and hands `from`
+    // straight back, so "pause this scan" is expressible. A caller that keeps
+    // passing 0 never finishes, by design.
+    let items = big_fixture()
+    let (none, at) = matching_from("e", items.view_of(), 5u64, 0u64)
+    assert none.is_empty()
+    assert at == 5u64
+    let prev = indices(matching_all("pro", items.view_of()).view_of())
+    let (none_w, at_w) = matching_within_from("proj", items.view_of(), prev.view_of(), 5u64, 0u64)
+    assert none_w.is_empty()
+    assert at_w == 5u64
+}
+
+test "a start past the end and an empty catalog both read as complete" {
+    let items = big_fixture()
+    let (past, at) = matching_from("e", items.view_of(), items.len() + 99u64, 10u64)
+    assert past.is_empty()
+    assert at == items.len()
+
+    let empty: Vec<quick.catalog.Item> = []
+    let (nothing, done) = matching_from("e", empty.view_of(), 0u64, 10u64)
+    assert nothing.is_empty()
+    assert done == 0u64
+    assert matching_all("e", empty.view_of()).is_empty()
+
+    // Narrowing within an empty candidate set is complete at zero too, even
+    // though the catalog itself is not empty.
+    let no_prev: Vec<u64> = []
+    let (kept, done_w) = matching_within_from("e", items.view_of(), no_prev.view_of(), 0u64, 10u64)
+    assert kept.is_empty()
+    assert done_w == 0u64
+}
+
+test "an empty query completes immediately rather than burning the budget" {
+    let items = big_fixture()
+    let (none, at) = matching_from("   ", items.view_of(), 0u64, 1u64)
+    assert none.is_empty()
+    assert at == items.len()
 }

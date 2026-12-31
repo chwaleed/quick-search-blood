@@ -90,6 +90,66 @@ pub fn scan_home(home: str, max_items: u64) -> Vec<quick.catalog.Item> needs { s
     out
 }
 
+/// Extra roots to index, one absolute path per line, from
+/// `$XDG_CONFIG_HOME/quick/roots` (falling back to `~/.config/quick/roots`).
+/// Blank lines and lines starting with `#` are ignored. A leading `~/` is
+/// expanded against `$HOME`. Returns empty when the file is absent, which is
+/// the normal case.
+///
+/// `scan_home` is hard-wired to `$HOME`, so `/opt`, `/mnt`, a second drive or a
+/// work directory elsewhere were invisible to the index with no way to ask for
+/// them.
+pub fn extra_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    // Neither variable set means there is no config directory to look in at
+    // all; "/.config/quick/roots" is a path belonging to someone else.
+    if cfg.is_empty() && home.is_empty() { return out }
+    let dir = if !cfg.is_empty() { cfg.clone() } else { "${home}/.config" }
+    // An unreadable or absent file reads as empty: the file not existing is the
+    // normal case, not an error worth reporting on every index rebuild.
+    let text = std.sys.Fs.read_text("${dir}/quick/roots") ?? ""
+    let lines = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1u64
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("~/") {
+            // With $XDG_CONFIG_HOME set but $HOME not, there is nothing to
+            // expand against; dropping the line beats indexing "/work".
+            if home.is_empty() { continue }
+            // "~/" is two ASCII bytes, so byte 2 is always a char boundary and
+            // the slice cannot trap mid-character.
+            let rest = line[2..].clone()
+            out.push("${home}/${rest}")
+            continue
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Walks each root with the same exclusions and cap as `scan_home`.
+///
+/// A root that does not exist, or is unreadable, is skipped silently — `walk`
+/// treats an unlistable directory as empty — so a stale line in a config file
+/// cannot stop the daemon indexing everything else.
+pub fn scan_roots(roots: [str], max_items: u64) -> Vec<quick.catalog.Item> needs { std.sys.Fs } {
+    let out: Vec<quick.catalog.Item> = []
+    let none: Vec<str> = []
+    let i: u64 = 0u64
+    while i < roots.len() {
+        // One shared `out` is what shares the cap: `walk` stops as soon as
+        // `out.len() >= max_items`, so ten roots in a config file cannot
+        // multiply the memory ceiling by ten.
+        walk(mut out, roots[i], max_items, 0i64, none.view_of())
+        i += 1u64
+    }
+    out
+}
+
 /// Breadth-first walk appending into `out`. `skip_top` names are ignored
 /// directly under `root` only, which is how the second pass avoids redoing the
 /// priority folders without paying for a seen-set over every path.
@@ -368,6 +428,84 @@ test "a self-referential symlink cannot make the walk loop" {
         std.sys.Fs.make_dir_all("/r/d")?
         std.sys.Fs.symlink("/r", "/r/d/up")?
         assert scan("/r", 100u64).len() == 1u64
+    }
+}
+
+test "the roots file ignores comments and blanks, trims, and expands ~" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/home/u/.cfg")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.cfg/quick")?
+        std.sys.write_text("/home/u/.cfg/quick/roots", "# a work drive\n\n  /mnt/work  \n~/elsewhere\n#/opt/off\n")?
+        let r = extra_roots()
+        assert r.len() == 2u64
+        // Trailing whitespace from a hand-edited file is not part of the path.
+        assert r[0] == "/mnt/work"
+        assert r[1] == "/home/u/elsewhere"
+    }
+}
+
+test "the roots file falls back to ~/.config when XDG_CONFIG_HOME is unset" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.config/quick")?
+        std.sys.write_text("/home/u/.config/quick/roots", "/opt/tools\n")?
+        let r = extra_roots()
+        assert r.len() == 1u64
+        assert r[0] == "/opt/tools"
+    }
+}
+
+test "no roots file is the normal case, not a failure" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        assert extra_roots().len() == 0u64
+    }
+}
+
+test "the cap is shared across roots, not granted to each one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mnt/a")?
+        std.sys.Fs.make_dir_all("/mnt/b")?
+        std.sys.write_text("/mnt/a/a1", "x")?
+        std.sys.write_text("/mnt/a/a2", "x")?
+        std.sys.write_text("/mnt/b/b1", "x")?
+        std.sys.write_text("/mnt/b/b2", "x")?
+        let roots: Vec<str> = ["/mnt/a", "/mnt/b"]
+        // Four files between them, so an uncapped scan is the yardstick.
+        assert scan_roots(roots.view_of(), 1000u64).len() == 4u64
+        // A per-root cap would yield 6 here; the ceiling is for all roots.
+        assert scan_roots(roots.view_of(), 3u64).len() == 3u64
+    }
+}
+
+test "a stale root line does not stop the roots after it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mnt/real")?
+        std.sys.write_text("/mnt/real/keep.txt", "x")?
+        let roots: Vec<str> = ["/mnt/gone", "/mnt/real"]
+        let items = scan_roots(roots.view_of(), 100u64)
+        assert items.len() == 1u64
+        assert items[0].action == "/mnt/real/keep.txt"
+    }
+}
+
+test "exclusions still apply under a root outside home" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/opt/app/node_modules/pkg")?
+        std.sys.write_text("/opt/app/node_modules/pkg/index.js", "x")?
+        std.sys.Fs.make_dir_all("/opt/app/.git")?
+        std.sys.write_text("/opt/app/.git/HEAD", "x")?
+        std.sys.write_text("/opt/app/keep.txt", "x")?
+        let roots: Vec<str> = ["/opt"]
+        let items = scan_roots(roots.view_of(), 1000u64)
+        // `app` and `keep.txt`; the dependency tree and the dotted directory
+        // are pruned whole exactly as they are under $HOME.
+        assert items.len() == 2u64
+        assert index_of_title(items.view_of(), "keep.txt") != std.u64.MAX
+        assert index_of_title(items.view_of(), "node_modules") == std.u64.MAX
+        assert index_of_title(items.view_of(), "index.js") == std.u64.MAX
+        assert index_of_title(items.view_of(), ".git") == std.u64.MAX
     }
 }
 

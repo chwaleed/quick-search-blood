@@ -2,10 +2,15 @@
 ///
 /// Everything that decides *what* to run is pure: `argv_of` splits a command
 /// line, `web_url` builds a search URL, `plan` turns an item plus the one
-/// environment choice it depends on into the exact argv, and `reason` turns a
-/// spawn failure into the row text. `launch` is then only the spawn, so §9 of
-/// the design is asserted as data without a display, a shell or a child process
-/// anywhere near the tests.
+/// environment choice it depends on into the exact argv, `clipboard_text` says
+/// what Ctrl+C should hold, and `reason` turns a spawn failure into the row
+/// text. `launch` is then only the spawn, so §9 of the design is asserted as
+/// data without a display, a shell or a child process anywhere near the tests.
+///
+/// No builder here ever produces a shell. Every path, query and command line
+/// arrives as its own argv element, so `;`, `$(...)`, a newline or a quote in a
+/// filename stays data — the one property that keeps a fuzzy match from
+/// becoming code execution.
 namespace quick.exec
 
 /// Uppercase nibbles for percent-encoding.
@@ -125,18 +130,35 @@ pub fn reveal_argv(path: str) -> Vec<str> {
     ]
 }
 
-/// Argv that puts `path` on the X11 CLIPBOARD selection.
+/// The text to copy for an item. Empty when copying makes no sense.
 ///
-/// `xclip` forks its own selection holder, so quick never has to become a
-/// resident selection participant servicing `SelectionRequest` while hidden —
-/// which is the whole reason Ctrl+C was a known gap.
-///
-/// The `sh -c` script is a *constant*: `xclip` reads the text on stdin, and the
-/// path arrives as `$1`, never spliced into the script. A launcher that
-/// interpolated a fuzzy-matched filename into shell text is how a quoting
-/// character in a filename becomes a command.
-pub fn copy_path_argv(path: str) -> Vec<str> {
-    ["/bin/sh", "-c", "printf %s \"$1\" | xclip -selection clipboard", "quick", path.clone()]
+/// Ctrl+C hands this to the panel's own X11 CLIPBOARD owner, so there is no
+/// argv and no `xclip`: an earlier `copy_path_argv` shelled out to
+/// `sh -c 'printf %s "$1" | xclip ...'`, which meant a copy only worked when
+/// `xclip` happened to be installed and left a stray process holding the
+/// selection. Owning CLIPBOARD in `x11_panel.c` removed both, and with them the
+/// only reason this layer ever built an argv for a copy.
+pub fn clipboard_text(it: quick.catalog.Item) -> str {
+    match it.kind {
+        // A clip copies its own full text back, which is what makes the
+        // history useful at all.
+        .Clip => it.action.clone()
+        // A path is what the user wants to paste into a terminal or a file
+        // dialog, not the `xdg-open` line `plan` would run.
+        .File | .Folder => it.action.clone()
+        // For everything command-shaped the action *is* the command line —
+        // including the `gdbus call ...` of a session item, which is the only
+        // honest answer to "copy this".
+        .App | .Setting | .Command => it.action.clone()
+        // The query alone is not what the row promises; the row opens a search,
+        // so copying it yields the same page.
+        .Web => web_url(it.action)
+        // `action` on a calc row is the raw result, not the grouped, rounded
+        // text the panel shows. Copying the two different strings for the same
+        // row is worse than making the panel pass its own, so this says "I do
+        // not know" rather than guessing.
+        .Calc => ""
+    }
 }
 
 /// Argv that moves `path` to the trash. `gio` is GLib's own tool, so it handles
@@ -144,6 +166,14 @@ pub fn copy_path_argv(path: str) -> Vec<str> {
 /// a plain rename cannot.
 ///
 /// `--` first: a path beginning with `-` would otherwise be read as an option.
+///
+/// There is deliberately no fallback. `gvfs-trash` was the old one and glib
+/// deleted it; the remaining alternative is implementing the freedesktop trash
+/// spec here — `.trashinfo`, the per-device `.Trash-$uid` lookup, collision
+/// renaming — and a half-done version of that is how a "trash" ends up being an
+/// unrecoverable `unlink`. `gio` ships with glib, so on the GNOME box this
+/// targets it is always present; if it is missing, `run_argv` reports
+/// `NotFound: gio` and nothing is deleted, which is the correct failure.
 ///
 /// This must never be reachable from a bare Enter — it needs its own row or
 /// Shift+Delete. A fuzzy match that deletes a file is unrecoverable UI.
@@ -274,8 +304,8 @@ pub fn reason(kind: std.sys.IoKind, path: str) -> str {
     }
 }
 
-/// Spawns a bare argv — the reveal, copy-path and trash actions, which are argv
-/// rather than items. Empty return means it started; otherwise the one-line
+/// Spawns a bare argv — the reveal and trash actions, which are argv rather
+/// than items. Empty return means it started; otherwise the one-line
 /// `reason` it did not. Daemon-level failures re-fail instead.
 pub fn run_argv(argv: [str], cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     try {
@@ -509,14 +539,39 @@ test "reveal highlights the file instead of opening its folder" {
     assert file_uri("/a/é#1") == "file:///a/%C3%A9%231"
 }
 
-test "copy path hands the path to xclip as an argument, not as script text" {
-    let p = copy_path_argv("/home/u/$(rm -rf ~).txt")
-    assert p.len() == 5u64
-    assert p[1] == "-c"
-    // The script is a constant; the path is $1, so nothing in a filename can
-    // ever be evaluated.
-    assert p[2] == "printf %s \"$1\" | xclip -selection clipboard"
-    assert p[4] == "/home/u/$(rm -rf ~).txt"
+test "a reveal URI cannot inject a second GVariant argument" {
+    // The URI is spliced into GVariant *text*, so a quote or a bracket in a
+    // filename would be parsed by gdbus rather than by the file manager. Every
+    // one of them is outside the unreserved set and comes back percent-encoded,
+    // which is what keeps the splice safe.
+    let p = reveal_argv("/tmp/a'],['file:///etc/shadow")
+    assert !p[9].contains("'],['")
+    // Slashes stay slashes — that is what makes this a path and not one opaque
+    // segment — so the defence is that `'`, `[`, `]` and `,` cannot.
+    assert p[9] == "['file:///tmp/a%27%5D%2C%5B%27file%3A///etc/shadow']"
+    // A newline would end the GVariant line too.
+    assert !reveal_argv("/tmp/a\nb")[9].contains("\n")
+}
+
+test "copying an item yields the path, the command or the search URL" {
+    let f = quick.catalog.Item.new(.File, "notes.md", "", "/home/u/notes.md", "")
+    assert clipboard_text(f) == "/home/u/notes.md"
+    let d = quick.catalog.Item.new(.Folder, "src", "", "/home/u/my src", "")
+    assert clipboard_text(d) == "/home/u/my src"
+    // An app copies what launches it, not the `xdg-open` line or the title.
+    let a = quick.catalog.Item.new(.App, "Firefox", "Browse", "firefox --new-window", "")
+    assert clipboard_text(a) == "firefox --new-window"
+    let s = quick.catalog.Item.new(.Setting, "Wi-Fi", "", "gnome-control-center wifi", "")
+    assert clipboard_text(s) == "gnome-control-center wifi"
+    let c = quick.catalog.Item.new(.Command, "Run: git status", "", "git status", "")
+    assert clipboard_text(c) == "git status"
+    // A web row copies the page it would open, so pasting it goes to the same
+    // place Enter would.
+    let w = quick.catalog.Item.new(.Web, "Search the web", "", "blood lang", "")
+    assert clipboard_text(w) == "https://www.google.com/search?q=blood%20lang"
+    // A calc row defers: the Item carries no formatted result.
+    let k = quick.catalog.Item.new(.Calc, "4", "2 + 2", "4", "")
+    assert clipboard_text(k) == ""
 }
 
 test "trash goes through gio, with the path past the option terminator" {
@@ -526,6 +581,30 @@ test "trash goes through gio, with the path past the option terminator" {
     assert p[1] == "trash"
     assert p[2] == "--"
     assert p[3] == "-weird name"
+}
+
+test "a hostile filename stays one argument everywhere it is used" {
+    // Not hypothetical: `touch '; rm -rf ~'` is legal on ext4, and a launcher
+    // that puts a fuzzy-matched name anywhere near `sh -c` runs it. Every
+    // builder below must hand the name over whole, unquoted and unescaped,
+    // because argv needs no quoting and adding any would corrupt the name.
+    let nasty = "/home/u/a; rm -rf ~ && $(id) `id` | tee /tmp/x.txt"
+    let it = quick.catalog.Item.new(.File, "a.txt", "", nasty.clone(), "")
+    let open = plan(it, "xterm")
+    assert open.len() == 2u64
+    assert open[1] == nasty
+    assert trash_argv(nasty)[3] == nasty
+    assert clipboard_text(it) == nasty
+    // The reveal path is the one exception that embeds the name in text at all
+    // — GVariant, not shell — so it must be encoded rather than passed through.
+    assert reveal_argv(nasty)[9] == "['file:///home/u/a%3B%20rm%20-rf%20~%20%26%26%20%24%28id%29%20%60id%60%20%7C%20tee%20/tmp/x.txt']"
+    // A typed command splits on whitespace only; the metacharacters survive as
+    // literal arguments rather than being evaluated.
+    let cmd = quick.catalog.Item.new(.Command, "", "", "rm -rf ~ ; echo $(id)", "")
+    let p = plan(cmd, "xterm")
+    assert p.len() == 6u64
+    assert p[3] == ";"
+    assert p[5] == "$(id)"
 }
 
 test "the terminal list prefers TERMINAL and always ends at xterm" {
@@ -538,25 +617,3 @@ test "the terminal list prefers TERMINAL and always ends at xterm" {
     assert unset[0] == "x-terminal-emulator"
     assert unset[3] == "xterm"
 }
-
-/// The text Ctrl+C should put on the clipboard for `it`. Empty when copying
-/// makes no sense for that kind.
-///
-/// A `.Calc` row returns "" on purpose: the Item never carries the answer —
-/// the calculator row is synthetic and its title IS the formatted result — so
-/// the panel supplies that text instead.
-pub fn clipboard_text(it: quick.catalog.Item) -> str {
-    match it.kind {
-        .File => it.action.clone()
-        .Folder => it.action.clone()
-        .App => it.action.clone()
-        .Setting => it.action.clone()
-        .Command => it.action.clone()
-        // A clip copies its own full text back, which is what makes the
-        // history useful at all.
-        .Clip => it.action.clone()
-        .Web => web_url(it.action)
-        .Calc => ""
-    }
-}
-

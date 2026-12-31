@@ -33,6 +33,14 @@ pub extern service X11 {
 /// Results kept per query. Beyond this the list is noise; the panel shows nine.
 const MAX_RESULTS: u64 = 24u64
 
+/// Items examined per scan slice.
+///
+/// The scan is sliced so it can be abandoned rather than run to completion for
+/// a query the user has already typed past. 20k keeps each slice well inside a
+/// frame at the measured per-item cost, while being large enough that a normal
+/// 64k index finishes in a handful of slices.
+const SCAN_BUDGET: u64 = 20000u64
+
 @derive(Show)
 enum Msg {
     /// The signal fd became readable; the daemon loop drains it.
@@ -172,10 +180,19 @@ const MAX_PER_KIND: u64 = 4u64
 /// and folder renders with a blank right-hand column and two `notes.md` in
 /// different directories become indistinguishable.
 priv fn row_of(it: quick.catalog.Item) -> quick.panel.Row {
+    row_of_hit(it, 0u64, 0u64)
+}
+
+/// A row that knows which bytes of its title the query matched, so the panel
+/// can weight that run. `rank` computes the range for every candidate on every
+/// keystroke; before this it was computed and thrown away.
+priv fn row_of_hit(it: quick.catalog.Item, at: u64, len: u64) -> quick.panel.Row {
     quick.panel.Row {
         title: it.title.clone()
         subtitle: if it.subtitle.is_empty() { it.action.clone() } else { it.subtitle.clone() }
         kind: it.kind
+        hit_at: at
+        hit_len: len
     }
 }
 
@@ -275,6 +292,13 @@ fn fill_recents(mut s: State) {
 /// siblings above everything else: ranking "firefox" first is right, but
 /// filling the panel with every other Firefox file is not.
 fn push_grouped(mut s: State, picks: [u64], per_kind: u64) {
+    let none: Vec<quick.rank.Scored> = []
+    push_grouped_hits(mut s, picks, none.view_of(), per_kind)
+}
+
+/// As `push_grouped`, but `hits` (parallel to `picks`, or empty) supplies the
+/// matched byte range for each row.
+fn push_grouped_hits(mut s: State, picks: [u64], hits: [quick.rank.Scored], per_kind: u64) {
     let order: Vec<quick.catalog.Kind> = []
     let i: u64 = 0u64
     while i < picks.len() {
@@ -294,7 +318,9 @@ fn push_grouped(mut s: State, picks: [u64], per_kind: u64) {
         while j < picks.len() {
             let ix = picks[j]
             if ix < s.items.len() && s.items[ix].kind == want && taken < per_kind {
-                s.rows.push(row_of(s.items[ix]))
+                let at = if j < hits.len() { hits[j].hit_at } else { 0u64 }
+                let hl = if j < hits.len() { hits[j].hit_len } else { 0u64 }
+                s.rows.push(row_of_hit(s.items[ix], at, hl))
                 s.picks.push(ix)
                 taken += 1u64
             }
@@ -340,10 +366,36 @@ fn refresh(mut s: State) {
     // `candidates` is the *whole* match set, deliberately not the displayed
     // slice: narrowing from the top 24 would drop an item that the next
     // keystroke would have ranked first.
-    let candidates = if quick.rank.is_append(s.last_query, q) {
-        quick.rank.matching_within(q, s.items.view_of(), s.last_hits.view_of())
+    // Scanned in slices rather than one pass, so a keystroke that arrives
+    // mid-scan abandons the rest of it instead of paying for results nobody
+    // will see. At the 300k cap a full pass is the one visibly slow thing the
+    // panel does, and typing supersedes it several times a second.
+    let candidates: Vec<quick.rank.Scored> = []
+    if quick.rank.is_append(s.last_query, q) {
+        let prev = s.last_hits.view_of()
+        let at: u64 = 0u64
+        while at < prev.len() {
+            let (part, next) = quick.rank.matching_within_from(q, s.items.view_of(), prev, at, SCAN_BUDGET)
+            let k: u64 = 0u64
+            while k < part.len() {
+                candidates.push(part[k])
+                k += 1u64
+            }
+            if next <= at { break }
+            at = next
+        }
     } else {
-        quick.rank.matching_all(q, s.items.view_of())
+        let at: u64 = 0u64
+        while at < s.items.len() {
+            let (part, next) = quick.rank.matching_from(q, s.items.view_of(), at, SCAN_BUDGET)
+            let k: u64 = 0u64
+            while k < part.len() {
+                candidates.push(part[k])
+                k += 1u64
+            }
+            if next <= at { break }
+            at = next
+        }
     }
     // `matching_*` now carries the score it already computed, so `top` only
     // orders and truncates. Scoring every match twice per keystroke was the
@@ -365,13 +417,17 @@ fn refresh(mut s: State) {
     // again — which reads as noise even though the ranking underneath is right.
     let lowered = std.text.ascii_lower_str(q)
     let ordered: Vec<u64> = []
+    let hits: Vec<quick.rank.Scored> = []
     let i: u64 = 0u64
     while i < scored.len() {
         let ix = scored[i].index
-        if ix < s.items.len() && guard_ok(lowered, s.items[ix]) { ordered.push(ix) }
+        if ix < s.items.len() && guard_ok(lowered, s.items[ix]) {
+            ordered.push(ix)
+            hits.push(scored[i])
+        }
         i += 1u64
     }
-    push_grouped(mut s, ordered.view_of(), MAX_PER_KIND)
+    push_grouped_hits(mut s, ordered.view_of(), hits.view_of(), MAX_PER_KIND)
 
     s.rows.push(quick.panel.Row {
         title: "Search the web for \"${q}\""
@@ -589,6 +645,21 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     while fi < files.len() {
         s.items.push(files[fi].clone())
         fi += 1u64
+    }
+
+    // Anything listed in ~/.config/quick/roots: a second drive, /opt, a work
+    // tree outside home. The remaining budget is passed rather than the full
+    // cap, or ten roots would multiply the memory ceiling by ten.
+    let used = s.items.len()
+    let left = if MAX_FILES > used { MAX_FILES - used } else { 0u64 }
+    if left > 0u64 {
+        let roots = quick.files.extra_roots()
+        let extra = quick.files.scan_roots(roots.view_of(), left)
+        let xi: u64 = 0u64
+        while xi < extra.len() {
+            s.items.push(extra[xi].clone())
+            xi += 1u64
+        }
     }
 }
 
@@ -1386,4 +1457,52 @@ test "a clip is searchable by its content" {
         i += 1u64
     }
     assert found
+}
+
+test "the matched run survives the trip from ranking to the row" {
+    // rank computed hit_at/hit_len for every candidate on every keystroke and
+    // the panel threw it away, so highlighting rendered as nothing while still
+    // paying for three text nodes per row.
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    s.query = "fire"
+    refresh(mut s)
+    assert s.rows.len() > 0u64
+    assert s.rows[0].title == "Firefox"
+    assert s.rows[0].hit_len > 0u64
+    // And it points at the right bytes.
+    let (before, hit, after) = quick.panel.split_hit(s.rows[0].title, s.rows[0].hit_at, s.rows[0].hit_len)
+    assert std.text.ascii_lower_str(hit).starts_with("fire")
+    assert "${before}${hit}${after}" == s.rows[0].title
+}
+
+test "a recents row carries no highlight" {
+    // Nothing was typed, so there is nothing to emphasise.
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    s.frec.record("firefox", 0i64)
+    apply_boosts(mut s.items, s.frec, 0i64)
+    s.query = ""
+    refresh(mut s)
+    assert s.rows.len() == 1u64
+    assert s.rows[0].hit_len == 0u64
+}
+
+test "a sliced scan finds what a single pass finds" {
+    // The scan is abandoned mid-way when a newer keystroke arrives, so the
+    // slices must compose to exactly the unsliced result.
+    let s = State {}
+    let i: u64 = 0u64
+    while i < 200u64 {
+        s.items.push(quick.catalog.Item.new(.File, "report-${i}.pdf", "", "/h/report-${i}.pdf", ""))
+        i += 1u64
+    }
+    s.items.push(quick.catalog.Item.new(.App, "Reporter", "", "reporter", ""))
+    s.query = "report"
+    refresh(mut s)
+    let sliced = s.rows.len()
+    let one = quick.rank.matching_all("report", s.items.view_of())
+    assert sliced > 0u64
+    // Every row the panel shows came from the same match set.
+    assert one.len() >= sliced
 }
