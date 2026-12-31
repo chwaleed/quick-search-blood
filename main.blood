@@ -77,7 +77,8 @@ struct State {
     /// what is actually active before hiding anything.
     focus_lost: bool = false
     /// What you have launched before, decayed by age. Applied to every item's
-    /// `boost`, so ranking reads it as a plain integer and never touches a map.
+    /// `frec`, so ranking reads it as a plain integer and never touches a map.
+    /// Also holds the query-keyed half, which `apply_learned` consults.
     frec: quick.frecency.Store = quick.frecency.Store.new()
     /// Wall clock sampled when the panel is shown, so `refresh` stays free of
     /// the clock service and remains testable.
@@ -120,13 +121,18 @@ priv fn kind_listed(seen: [quick.catalog.Kind], k: quick.catalog.Kind) -> bool {
     false
 }
 
-/// Rewrites every item's within-tier boost from the frecency store, so ranking
+/// Rewrites every item's learned bonus from the frecency store, so ranking
 /// reads one integer per item instead of hashing a key per keystroke.
+///
+/// Writes `frec`, never `boost`. They used to be the same field, so this loop
+/// overwrote the priority-folder boost that `files.scan_home` had just set —
+/// silently killing the feature that floats ~/Downloads and ~/Documents above
+/// the rest of the home directory, for every item, on every panel open.
 fn apply_boosts(mut items: Vec<quick.catalog.Item>, frec: quick.frecency.Store, now_ns: i64) {
     let i: u64 = 0u64
     while i < items.len() {
         let key = items[i].action.clone()
-        items[i].boost = frec.bonus_for(key, now_ns)
+        items[i].frec = frec.bonus_for(key, now_ns)
         i += 1u64
     }
 }
@@ -138,19 +144,21 @@ fn apply_boosts(mut items: Vec<quick.catalog.Item>, frec: quick.frecency.Store, 
 /// recents, because the overwhelmingly common action is reopening something you
 /// already use.
 ///
-/// Reads `Item.boost`, not the frecency map: the boost already *is* the decayed
-/// weight, so this is an integer compare across the index rather than one hash
-/// lookup per path.
+/// Reads `Item.frec`, not the frecency map: it already *is* the decayed weight,
+/// so this is an integer compare across the index rather than one hash lookup
+/// per path. Deliberately not `boost` — that carries the static priority-folder
+/// bonus, so filtering on it would offer every file under ~/Downloads as
+/// something you had launched.
 fn fill_recents(mut s: State) {
     let best: Vec<u64> = []
     let i: u64 = 0u64
     while i < s.items.len() {
-        let b = s.items[i].boost
+        let b = s.items[i].frec
         if b > 0i64 {
             let pos = best.len()
             let j: u64 = 0u64
             while j < best.len() {
-                if b > s.items[best[j]].boost {
+                if b > s.items[best[j]].frec {
                     pos = j
                     break
                 }
@@ -219,9 +227,17 @@ fn refresh(mut s: State) {
     } else {
         quick.rank.matching_all(q, s.items.view_of())
     }
-    let scored = quick.rank.top(q, s.items.view_of(), candidates.view_of(), MAX_RESULTS)
+    // `matching_*` now carries the score it already computed, so `top` only
+    // orders and truncates. Scoring every match twice per keystroke was the
+    // single largest cost on the hot path.
+    let scored = quick.rank.top(s.items.view_of(), candidates.view_of(), MAX_RESULTS)
     s.last_query = q.clone()
-    s.last_hits = move candidates
+    s.last_hits = quick.rank.indices(candidates.view_of())
+
+    // Lift anything you have previously chosen for this exact query. Unlike the
+    // per-item count this is allowed to cross a tier: "when I type ch I mean
+    // Chrome" is a correction made explicitly, not a habit inferred from counts.
+    quick.rank.apply_learned(mut scored, s.items.view_of(), s.frec, q, s.now_ns)
 
     // Group by category, the way Spotlight does. A kind's position is set by
     // its best result and the rank order inside a kind is untouched, so the
@@ -513,6 +529,10 @@ fn run_daemon() -> u8
             if !key.is_empty() {
                 let now = std.time.wall_ns()
                 state.frec.record(key, now)
+                // Also remember that this exact query was answered by this
+                // result, so the correction sticks after being made once.
+                let asked = state.query.trim()
+                if !asked.is_empty() { state.frec.record_pair(asked, key, now) }
                 // Written through on every launch. The file is a few hundred
                 // bytes, and a launcher that forgets what you did because it
                 // was killed rather than closed is worse than a tiny write.
@@ -855,4 +875,49 @@ test "a file row falls back to its path when the index stored no subtitle" {
     // An item that does carry a subtitle keeps it.
     let app = quick.catalog.Item.new(.App, "Firefox", "Web Browser", "firefox", "")
     assert row_of(app).subtitle == "Web Browser"
+}
+
+test "a frecency rescan no longer erases the priority-folder boost" {
+    // Regression: apply_boosts wrote the frecency bonus into `boost`, the same
+    // field files.scan_home had just used for PRIORITY_BOOST. Every panel open
+    // wiped it, so the feature that floats ~/Downloads above the rest of the
+    // home directory never actually worked.
+    let s = State {}
+    let it = quick.catalog.Item.new(.Folder, "Downloads", "", "/h/Downloads", "")
+    it.boost = quick.files.PRIORITY_BOOST
+    s.items.push(it)
+    s.frec.record("/h/Downloads", 0i64)
+    apply_boosts(mut s.items, s.frec, 0i64)
+    assert s.items[0].boost == quick.files.PRIORITY_BOOST
+    assert s.items[0].frec > 0i64
+}
+
+test "recents are what you launched, not what sits in a priority folder" {
+    let s = State {}
+    let seeded = quick.catalog.Item.new(.Folder, "Downloads", "", "/h/Downloads", "")
+    seeded.boost = quick.files.PRIORITY_BOOST
+    s.items.push(seeded)
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    s.frec.record("firefox", 0i64)
+    apply_boosts(mut s.items, s.frec, 0i64)
+    s.query = ""
+    refresh(mut s)
+    // Only the launched one is offered, however high the static boost is.
+    assert s.rows.len() == 1u64
+    assert s.rows[0].title == "Firefox"
+}
+
+test "a learned query-and-result pair sticks after one correction" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Chromium", "", "chromium", ""))
+    s.items.push(quick.catalog.Item.new(.App, "Chrome", "", "google-chrome", ""))
+    s.query = "ch"
+    refresh(mut s)
+    let before = s.rows[0].title.clone()
+
+    // Teach it that "ch" means whichever one did not win.
+    let teach = if before == "Chrome" { "chromium" } else { "google-chrome" }
+    s.frec.record_pair("ch", teach, 0i64)
+    refresh(mut s)
+    assert s.rows[0].title != before
 }

@@ -60,6 +60,13 @@ pub struct Item {
     /// directory. Deliberately small: it reorders items *inside* a match tier
     /// and can never promote a weaker match over a stronger one.
     pub boost: i64 = 0i64
+    /// The decayed launch count, written by the daemon on every rescan.
+    ///
+    /// Separate from `boost` because the daemon *overwrites* this field: when
+    /// the two shared one, every rescan erased the priority-folder boost and
+    /// "prioritize the folders people use" shipped as a no-op. `quick.rank`
+    /// adds both.
+    pub frec: i64 = 0i64
 }
 
 /// Builds an item, precomputing everything the per-keystroke path needs so

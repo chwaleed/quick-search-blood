@@ -5,10 +5,14 @@
 /// launch gives the same ranking as "weight each visit by its age" at O(1)
 /// space, which matters because this file is rewritten on every launch.
 ///
-/// The bonus lands in `Item.boost`, which `quick.rank` adds *inside* a match
+/// The bonus lands in `Item.frec`, which `quick.rank` adds *inside* a match
 /// tier. It can reorder two equally-good name matches, and can never promote a
 /// weak match over a strong one — typing a full name must always win, however
 /// often you have launched something else.
+///
+/// The one exception is the query-keyed half — `record_pair`, `pair_bonus` —
+/// which is allowed to cross tiers, because "when I type ch I mean Chrome" is a
+/// correction the user made explicitly rather than a habit inferred from counts.
 namespace quick.frecency
 
 /// 30 days, in nanoseconds. A thing launched daily holds a high score; a thing
@@ -24,6 +28,7 @@ pub const MAX_BONUS: i64 = 600i64
 /// single launch.
 pub const PRUNE_BELOW: f64 = 0.02
 
+@derive(Copy)
 pub struct Entry {
     pub hits: f64
     pub last_ns: i64
@@ -35,7 +40,10 @@ pub struct Entry {
 /// undecayed rather than amplified, so a wrong clock can never inflate a score.
 pub fn decay(hits: f64, from_ns: i64, now_ns: i64) -> f64 {
     if now_ns <= from_ns { return hits }
-    let age = (now_ns - from_ns).to_f64()
+    // Widen before subtracting. `now - from` on two i64 nanosecond stamps
+    // overflows and *traps* once they are more than ~292 years apart, which is
+    // one hand-edited or truncated line away and took the daemon down at login.
+    let age = now_ns.to_f64() - from_ns.to_f64()
     let half: f64 = 0.5
     hits * half.pow(age / HALF_LIFE_NS)
 }
@@ -65,7 +73,7 @@ pub fn Store.weight(s: Store, key: str, now_ns: i64) -> f64 {
     if e is .Some(found) { decay(found.hits, found.last_ns, now_ns) } else { 0.0 }
 }
 
-/// Bonus for `key`, ready to drop into `Item.boost`.
+/// Bonus for `key`, ready to drop into `Item.frec`.
 pub fn Store.bonus_for(s: Store, key: str, now_ns: i64) -> i64 {
     bonus(s.weight(key, now_ns))
 }
@@ -74,6 +82,29 @@ pub fn Store.bonus_for(s: Store, key: str, now_ns: i64) -> i64 {
 pub fn Store.record(mut s: Store, key: str, now_ns: i64) {
     let next = s.weight(key, now_ns) + 1.0
     s.entries.insert(key.clone(), Entry { hits: next, last_ns: now_ns })
+}
+
+/// Key for the query-keyed half of the store — Spotlight's Top Hit.
+///
+/// Per-item frecency learns "you launch Chrome a lot"; this learns "when you
+/// type ch you mean Chrome", which is the correction people expect to stick
+/// after making it once.
+///
+/// The two halves share one file, one decay and one prune. The separator is
+/// `US` (0x1f): `encode` only refuses keys holding a tab or a newline, and no
+/// query or action contains a unit separator, so no migration and no second
+/// file. A plain action key can never collide with a pair key, because a plain
+/// key holds no separator at all.
+pub fn pair_key(query: str, action: str) -> str { "${query}\u{1f}${action}" }
+
+/// Records that `query` was answered by `action`.
+pub fn Store.record_pair(mut s: Store, query: str, action: str, now_ns: i64) {
+    s.record(pair_key(query, action), now_ns)
+}
+
+/// Bonus for a learned `(query, action)` pair; `0` when the pair is unseen.
+pub fn Store.pair_bonus(s: Store, query: str, action: str, now_ns: i64) -> i64 {
+    s.bonus_for(pair_key(query, action), now_ns)
 }
 
 /// `key<TAB>hits_milli<TAB>last_ns`, one per line.
@@ -119,8 +150,12 @@ pub fn decode(text: str) -> Store {
         if key.is_empty() { continue }
         let milli = std.num.parse_u64(parts[1].trim()) ?? std.u64.MAX
         if milli == std.u64.MAX { continue }
-        let last = std.num.parse_i64(parts[2].trim()) ?? std.i64.MIN
-        if last == std.i64.MIN { continue }
+        // A wall-clock nanosecond stamp is never negative, so one guard covers
+        // both an unparseable field and the far-past stamp that made `decay`
+        // trap on `now - from`. Rejecting only `i64.MIN` left every other
+        // corrupt stamp to crash the daemon at login.
+        let last = std.num.parse_i64(parts[2].trim()) ?? -1i64
+        if last < 0i64 { continue }
         s.entries.insert(move key, Entry { hits: milli.to_f64() / 1000.0, last_ns: last })
     }
     s
@@ -145,12 +180,16 @@ pub fn load() -> Store needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Writes the store, creating the directory on first use.
+///
+/// Atomic rather than in-place: `write_text` truncates first, so a crash or a
+/// full disk mid-write leaves a half line that `decode` then drops. Benign, but
+/// `write_atomic` is the same one call.
 pub fn save(s: Store, now_ns: i64) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let p = path()
     if p.is_empty() { return }
     let dir = std.path.parent(p) ?? ""
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    std.sys.write_text(p, encode(s, now_ns))?
+    std.sys.Fs.write_atomic(p, std.bytes.of_str(encode(s, now_ns)).view_of())?
 }
 
 priv const DAY: i64 = 86400000000000i64
@@ -231,6 +270,32 @@ test "a key holding a tab is never written, because it could not be read back" {
     let back = decode(encode(s, 0i64))
     assert back.len() == 1u64
     assert back.weight("clean", 0i64) > 0.0
+}
+
+test "a far-past timestamp is dropped instead of trapping on the age" {
+    // Regression: `now - from` on an i64 nanosecond stamp overflows and traps
+    // once the two are ~292 years apart. The daemon loads this file at login,
+    // so one corrupt line was a crash on every start.
+    let s = decode("firefox\t1000\t-9223372036854775807\n")
+    assert s.len() == 0u64
+    assert s.weight("firefox", 1700000000000000000i64) == 0.0
+    assert s.bonus_for("firefox", 1700000000000000000i64) == 0i64
+    // And the arithmetic itself no longer traps, whatever a future caller does.
+    assert decay(1.0, std.i64.MIN + 1i64, std.i64.MAX) >= 0.0
+}
+
+test "a learned query-action pair scores apart from the plain action" {
+    let s = Store.new()
+    s.record_pair("ch", "google-chrome", 0i64)
+    assert s.pair_bonus("ch", "google-chrome", 0i64) > 0i64
+    // A different query, or the bare action, is a different key entirely: the
+    // plain per-item frecency must not be touched by one learned correction.
+    assert s.pair_bonus("chr", "google-chrome", 0i64) == 0i64
+    assert s.bonus_for("google-chrome", 0i64) == 0i64
+    // Pairs share the file, the decay and the prune with everything else.
+    let back = decode(encode(s, 0i64))
+    assert back.pair_bonus("ch", "google-chrome", 0i64) == s.pair_bonus("ch", "google-chrome", 0i64)
+    assert encode(s, (HALF_LIFE_NS * 10.0).to_i64()).is_empty()
 }
 
 test "a malformed file degrades to forgetting, not to failing" {

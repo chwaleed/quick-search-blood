@@ -6,16 +6,26 @@
 /// above Firefox when the user typed "firefox". That failure mode is the whole
 /// reason this is not one summed score.
 ///
-/// Nothing here allocates. The scorer reads `str.byte` directly rather than
-/// going through the `fuzzy` package, whose entry points take `[u8]` and would
-/// need a `Vec<u8>` per item per keystroke — at the 150k-path budget in §8 of
-/// the design that allocation dominates the measurement.
+/// Nothing here allocates per item. The scorer reads `str.byte` directly rather
+/// than going through the `fuzzy` package, whose entry points take `[u8]` and
+/// would need a `Vec<u8>` per item per keystroke — at the 150k-path budget in §8
+/// of the design that allocation dominates the measurement. The one allocation
+/// per keystroke is `Query.of`, which tokenises the query once for the whole
+/// scan instead of once per item.
 namespace quick.rank
 
 @derive(Copy, Eq, Show)
 pub struct Scored {
     pub index: u64
     pub score: i64
+    /// Where the query matched inside `title`, as one contiguous byte run.
+    ///
+    /// `hit_len == 0` means "nothing worth highlighting". An initialism, a
+    /// subsequence or a keyword hit would scatter a dozen one-byte runs across
+    /// the row, which reads as noise rather than as feedback, so those report
+    /// no run at all. A multi-token query reports the first token's run only.
+    pub hit_at: u64 = 0u64
+    pub hit_len: u64 = 0u64
 }
 
 /// Tier floors. The gap between tiers exceeds every within-tier term, so tier
@@ -28,6 +38,10 @@ pub const T_SUBSTR: i64 = 3000i64
 pub const T_SUBSEQ: i64 = 2000i64
 /// Any match that only hit the secondary text. Always below every name tier.
 pub const T_EXTRA: i64 = 1000i64
+
+/// The width of one tier. Tier floors are exact multiples of it, so a combined
+/// score splits back into tier and within-tier terms by division.
+priv const TIER: i64 = 1000i64
 
 /// True when `needle` is a subsequence of `hay`, both already lowercased.
 pub fn is_subseq(hay: str, needle: str) -> bool {
@@ -58,10 +72,11 @@ priv fn index_of(hay: str, needle: str) -> u64 {
 
 priv fn is_break(c: u8) -> bool { c == 32u8 || c == 45u8 || c == 95u8 || c == 46u8 }
 
-/// True when `needle` starts some word of `hay`, so "stud" hits
-/// "visual studio code" but "tudio" does not.
-pub fn word_prefix(hay: str, needle: str) -> bool {
-    if needle.is_empty() { return true }
+/// Byte offset of the word of `hay` that `needle` starts, or `std.u64.MAX`.
+/// Returning the offset rather than a bool is what lets the panel underline the
+/// matched run: the position falls out of the scoring walk for free.
+priv fn word_prefix_at(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
     let i: u64 = 0u64
     let at_break = true
     while i < hay.len() {
@@ -69,12 +84,18 @@ pub fn word_prefix(hay: str, needle: str) -> bool {
         if at_break && c == needle.byte(0u64) {
             let j: u64 = 0u64
             while j < needle.len() && i + j < hay.len() && hay.byte(i + j) == needle.byte(j) { j += 1u64 }
-            if j == needle.len() { return true }
+            if j == needle.len() { return i }
         }
         at_break = is_break(c)
         i += 1u64
     }
-    false
+    std.u64.MAX
+}
+
+/// True when `needle` starts some word of `hay`, so "stud" hits
+/// "visual studio code" but "tudio" does not.
+pub fn word_prefix(hay: str, needle: str) -> bool {
+    word_prefix_at(hay, needle) != std.u64.MAX
 }
 
 /// How tightly `needle` fits into `hay` as a subsequence, 0..99. A tight match
@@ -126,40 +147,142 @@ priv fn launchable(k: quick.catalog.Kind) -> i64 {
     }
 }
 
-/// Scores one item against an already-lowercased, already-trimmed query.
-/// `.None` when the query does not match at all.
+/// Everything about an item that does not depend on the query. Added once, so a
+/// multi-token query combines tiers before the weight lands.
 ///
-/// `qmask` is the query's character-presence mask; the mask test rejects most
-/// of the index with a single AND before any byte comparison happens.
-pub fn score(query: str, qmask: u64, it: quick.catalog.Item) -> Option<i64> {
-    if query.is_empty() { return .None }
-    if !quick.catalog.mask_admits(it.mask, qmask) { return .None }
+/// `boost` is the catalog's own within-tier nudge (priority folders) and `frec`
+/// is the decayed launch count. They are separate fields because the daemon
+/// rewrites `frec` on every scan and would otherwise erase `boost` — which is
+/// exactly what commit 0e387e3's "prioritize the folders people use" did.
+priv fn weight_of(it: quick.catalog.Item) -> i64 {
+    quick.catalog.Kind.weight(it.kind) + it.boost + it.frec + launchable(it.kind)
+}
 
-    // Kind weight plus the item's own within-tier boost. Both are small
-    // relative to the 1000-point tier gap, so neither can cross tiers.
-    // `launchable` deliberately does cross one; see its comment.
-    let weight = quick.catalog.Kind.weight(it.kind) + it.boost + launchable(it.kind)
+/// One token's match: its tier plus the within-tier terms, and where it landed
+/// in `name`. Carries no kind weight.
+@derive(Copy)
+priv struct Hit {
+    tier: i64
+    at: u64
+    len: u64
+}
+
+/// Matches one already-lowercased token against an item.
+priv fn match_hit(query: str, it: quick.catalog.Item) -> Option<Hit> {
     let name = it.name
 
-    if name == query { return .Some(T_EXACT + weight) }
-    if name.starts_with(query) { return .Some(T_PREFIX + weight) }
-    if word_prefix(name, query) { return .Some(T_WORD + weight) }
+    if name == query { return .Some(Hit { tier: T_EXACT, at: 0u64, len: query.len() }) }
+    if name.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: query.len() }) }
+    let w = word_prefix_at(name, query)
+    if w != std.u64.MAX { return .Some(Hit { tier: T_WORD, at: w, len: query.len() }) }
     // Only a multi-character query may match an initialism; otherwise every
     // single letter would acronym-match half the index.
     if query.len() > 1u64 && it.initials.starts_with(query) {
-        return .Some(T_INITIALS + weight)
+        return .Some(Hit { tier: T_INITIALS, at: 0u64, len: 0u64 })
     }
-    if index_of(name, query) != std.u64.MAX { return .Some(T_SUBSTR + weight) }
+    let at = index_of(name, query)
+    if at != std.u64.MAX { return .Some(Hit { tier: T_SUBSTR, at, len: query.len() }) }
     if is_subseq(name, query) {
-        return .Some(T_SUBSEQ + weight + tightness(name, query))
+        return .Some(Hit { tier: T_SUBSEQ + tightness(name, query), at: 0u64, len: 0u64 })
     }
     // Secondary text, bottom tier. A keyword hit is a real hit, but it must
     // never displace something whose name matched.
     if !it.extra.is_empty() {
-        if index_of(it.extra, query) != std.u64.MAX { return .Some(T_EXTRA + weight + 50i64) }
-        if is_subseq(it.extra, query) { return .Some(T_EXTRA + weight) }
+        if index_of(it.extra, query) != std.u64.MAX { return .Some(Hit { tier: T_EXTRA + 50i64, at: 0u64, len: 0u64 }) }
+        if is_subseq(it.extra, query) { return .Some(Hit { tier: T_EXTRA, at: 0u64, len: 0u64 }) }
     }
     .None
+}
+
+/// Scores one item against an already-lowercased, already-trimmed single-token
+/// query. `.None` when the query does not match at all.
+///
+/// `qmask` is the query's character-presence mask; the mask test rejects most
+/// of the index with a single AND before any byte comparison happens.
+///
+/// Multi-word queries go through `Scored.of`, which splits on spaces. This one
+/// treats a space as a literal byte, which is what it has always done.
+pub fn score(query: str, qmask: u64, it: quick.catalog.Item) -> Option<i64> {
+    if query.is_empty() { return .None }
+    if !quick.catalog.mask_admits(it.mask, qmask) { return .None }
+    let .Some(h) = match_hit(query, it) else { return .None }
+    .Some(h.tier + weight_of(it))
+}
+
+/// A query, lowercased and split into tokens once per keystroke.
+pub struct Query {
+    /// Lowercased, non-empty, space-separated tokens.
+    pub tokens: Vec<str>
+    /// Union of every token's presence mask; the single-AND rejection test.
+    pub mask: u64
+}
+
+/// Tokenises a raw query.
+pub fn Query.of(raw: str) -> Query {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let tokens: Vec<str> = []
+    let mask: u64 = 0u64
+    let parts = low.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t = parts[i].clone()
+        if !t.is_empty() {
+            mask = mask | quick.catalog.mask_of(t)
+            tokens.push(move t)
+        }
+        i += 1u64
+    }
+    Query { tokens: move tokens, mask }
+}
+
+/// Scores one item against every token of `q`; `.None` unless all of them hit.
+///
+/// Multi-word search used to fail outright: `score` treats the space as a
+/// literal byte, so "code visual" and "pdf invoice" matched nothing and fell
+/// through to the web row. Requiring every token, in any order, subsumes the
+/// ordering problem instead of special-casing it.
+///
+/// The combined score is the **lowest** tier any token reached plus the sum of
+/// the within-tier terms, so adding a word can only ever move a result down a
+/// tier — a strong hit on one word never drags a weak hit on another above a
+/// result that matched both well.
+pub fn Scored.of(q: Query, index: u64, it: quick.catalog.Item) -> Option<Scored> {
+    if q.tokens.is_empty() { return .None }
+    if !quick.catalog.mask_admits(it.mask, q.mask) { return .None }
+    let min_tier = std.i64.MAX
+    let within: i64 = 0i64
+    let at: u64 = 0u64
+    let len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < q.tokens.len() {
+        let .Some(h) = match_hit(q.tokens[i], it) else { return .None }
+        let tier = (h.tier / TIER) * TIER
+        if tier < min_tier { min_tier = tier }
+        within += h.tier - tier
+        // Only the first token's run is highlighted; three underlined runs on
+        // one row is the noise this is meant to avoid.
+        if i == 0u64 {
+            at = h.at
+            len = h.len
+        }
+        i += 1u64
+    }
+    // Eleven tokens at full tightness would otherwise sum past a tier floor and
+    // break the one invariant this whole file exists to keep.
+    if within >= TIER { within = TIER - 1i64 }
+    .Some(Scored { index, score: min_tier + within + weight_of(it), hit_at: at, hit_len: len })
+}
+
+/// The matched run as individual byte offsets, for the renderer's highlight
+/// pass. Empty when there is nothing worth highlighting.
+pub fn hit_offsets(s: Scored) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.hit_len {
+        out.push(s.hit_at + i)
+        i += 1u64
+    }
+    out
 }
 
 /// Orders two results. Total and deterministic: equal scores fall back to the
@@ -175,6 +298,14 @@ priv fn ahead(a_score: i64, a: quick.catalog.Item, b_score: i64, b: quick.catalo
 /// Inserts into an already-sorted list, keeping at most `limit` entries.
 priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Scored, limit: u64) {
     if limit == 0u64 { return }
+    // One compare before the walk. `out` is sorted by this same strict total
+    // order, so a hit that cannot beat its last entry cannot place at all once
+    // the list is full. Walking all 24 entries first and only then checking the
+    // limit cost 3.6 ms of top's measured 7.52.
+    if out.len() >= limit {
+        let worst = out[out.len() - 1u64]
+        if !ahead(hit.score, items[hit.index], worst.score, items[worst.index]) { return }
+    }
     let pos = out.len()
     let i: u64 = 0u64
     while i < out.len() {
@@ -189,30 +320,31 @@ priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Sc
     // Shift the tail right by one to open `pos`.
     let j = out.len() - 1u64
     while j > pos {
-        let tmp = out[j - 1u64]
         out[j] = out[j - 1u64]
-        out[j - 1u64] = tmp
-        let _ = tmp
         j -= 1u64
     }
     out[pos] = hit
     while out.len() > limit { let _ = out.pop() ?? Scored { index: 0u64, score: 0i64 } }
 }
 
-/// Every index that matches, unordered and **unbounded**.
+/// Every match, scored, unordered and **unbounded**.
 ///
 /// The candidate set must never be truncated: it is what the next keystroke
 /// narrows from, and dropping a low-ranked match here would lose an item that
 /// a longer query scores highly. Display truncation belongs in `top`, not here.
 /// This pass is O(n) with no insertion, so leaving it unbounded is cheap.
-pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() { return out }
-    let qmask = quick.catalog.mask_of(q)
+///
+/// The scores travel with the indices because `top` used to recompute every one
+/// of them: scoring the index twice per keystroke measured 12.69 ms against a
+/// 7.8 ms budget, and handing the scores over brought it to 4.18 with
+/// bit-identical output.
+pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    let q = Query.of(query)
+    if q.tokens.is_empty() { return out }
     let i: u64 = 0u64
     while i < items.len() {
-        if score(q, qmask, items[i]) is .Some(_) { out.push(i) }
+        if Scored.of(q, i, items[i]) is .Some(s) { out.push(s) }
         i += 1u64
     }
     out
@@ -224,39 +356,97 @@ pub fn matching_all(query: str, items: [quick.catalog.Item]) -> Vec<u64> {
 /// query to be a subsequence of some field, and if `q` is not a subsequence of
 /// a string then neither is `q + c`. Callers must use `matching_all` for
 /// backspace, paste, or any edit that is not an append — see `is_append`.
-pub fn matching_within(query: str, items: [quick.catalog.Item], prev: [u64]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() { return out }
-    let qmask = quick.catalog.mask_of(q)
+pub fn matching_within(query: str, items: [quick.catalog.Item], prev: [u64]) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    let q = Query.of(query)
+    if q.tokens.is_empty() { return out }
     let i: u64 = 0u64
     while i < prev.len() {
         let ix = prev[i]
         if ix < items.len() {
-            if score(q, qmask, items[ix]) is .Some(_) { out.push(ix) }
+            if Scored.of(q, ix, items[ix]) is .Some(s) { out.push(s) }
         }
         i += 1u64
     }
     out
 }
 
-/// The best `limit` of `candidates`, in display order.
-pub fn top(query: str, items: [quick.catalog.Item], candidates: [u64], limit: u64) -> Vec<Scored> {
-    let out: Vec<Scored> = []
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() { return out }
-    let qmask = quick.catalog.mask_of(q)
+/// The bare indices of a candidate set, for the caller's narrowing state.
+pub fn indices(candidates: [Scored]) -> Vec<u64> {
+    let out: Vec<u64> = []
     let i: u64 = 0u64
     while i < candidates.len() {
-        let ix = candidates[i]
+        out.push(candidates[i].index)
+        i += 1u64
+    }
+    out
+}
+
+/// The best `limit` of `candidates`, in display order. Scores come from the
+/// candidate set; nothing is rescored here.
+pub fn top(items: [quick.catalog.Item], candidates: [Scored], limit: u64) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let c = candidates[i]
+        if c.index < items.len() { insert_ranked(mut out, items, c, limit) }
+        i += 1u64
+    }
+    out
+}
+
+/// What a learned (query, action) pair is worth: above `LAUNCHABLE` plus a full
+/// tier, so correcting the launcher once — typing "ch", picking Chrome — sticks
+/// even though the pane or folder that won on tier is still there.
+///
+/// Not unbounded: two tiers of difference still beats a learned pair, because a
+/// result whose *name* is exactly what you typed should win over last week's
+/// habit.
+pub const LEARNED: i64 = 2600i64
+
+/// Re-ranks the visible window with query-keyed frecency — Spotlight's Top Hit.
+///
+/// Per-item frecency cannot do this: it knows "you launch Chrome a lot", not
+/// "when you type ch you mean Chrome". Keyed on the pair, one correction is
+/// permanent.
+///
+/// ponytail: runs over `top`'s output, not the whole candidate set, so a
+/// learned item that did not make the top `limit` is not hoisted. That is 24
+/// map lookups per keystroke instead of 20k; if a real miss ever shows up,
+/// widen the window passed to `top` rather than moving this into the scan.
+pub fn apply_learned(mut rows: Vec<Scored>, items: [quick.catalog.Item], store: quick.frecency.Store, query: str, now_ns: i64) {
+    if rows.is_empty() { return }
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return }
+    let touched = false
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let ix = rows[i].index
         if ix < items.len() {
-            if score(q, qmask, items[ix]) is .Some(s) {
-                insert_ranked(mut out, items, Scored { index: ix, score: s }, limit)
+            let b = store.pair_bonus(q, items[ix].action, now_ns)
+            if b > 0i64 {
+                rows[i].score += LEARNED + b
+                touched = true
             }
         }
         i += 1u64
     }
-    out
+    if !touched { return }
+    // Re-sort through the same comparator, so the order stays the strict total
+    // one the rest of the file guarantees.
+    let sorted: Vec<Scored> = []
+    let n = rows.len()
+    let j: u64 = 0u64
+    while j < n {
+        insert_ranked(mut sorted, items, rows[j], n)
+        j += 1u64
+    }
+    rows.clear()
+    let k: u64 = 0u64
+    while k < sorted.len() {
+        rows.push(sorted[k])
+        k += 1u64
+    }
 }
 
 /// Full scan then rank. An empty query yields nothing: the caller decides what
@@ -267,14 +457,14 @@ pub fn top(query: str, items: [quick.catalog.Item], candidates: [u64], limit: u6
 /// kept because the tests read far better through it.
 priv fn rank(query: str, items: [quick.catalog.Item], limit: u64) -> Vec<Scored> {
     let all = matching_all(query, items)
-    top(query, items, all.view_of(), limit)
+    top(items, all.view_of(), limit)
 }
 
 /// Rank restricted to the previous match set. Private for the same reason as
 /// `rank`.
 priv fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64) -> Vec<Scored> {
     let kept = matching_within(query, items, prev)
-    top(query, items, kept.view_of(), limit)
+    top(items, kept.view_of(), limit)
 }
 
 /// Whether `next` merely appends to `prev`, so `narrow` may be used.
@@ -385,6 +575,26 @@ test "the limit is honored and keeps the best entries" {
     assert two[1].index == all[1].index
 }
 
+test "a full list rejects a worse hit without walking it" {
+    // Regression guard for the early-out in `insert_ranked`: the cheap compare
+    // must not change which entries survive.
+    let items: Vec<quick.catalog.Item> = []
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let n = "zz"
+        std.text.push_u64(mut n, i)
+        items.push(quick.catalog.Item.new(.File, "aaa${n}", "", "/x/${n}", ""))
+        i += 1u64
+    }
+    // Every title starts with "aaa", so all 100 prefix-match and the tie breaks
+    // on title length then title order: aaa0, aaa1, aaa2.
+    let three = rank("aaa", items.view_of(), 3u64)
+    assert three.len() == 3u64
+    assert items[three[0].index].title == "aaazz0"
+    assert items[three[1].index].title == "aaazz1"
+    assert items[three[2].index].title == "aaazz2"
+}
+
 test "ordering is total, so equal scores never swap between runs" {
     let items = fixture()
     let a = rank("e", items.view_of(), 10u64)
@@ -409,7 +619,7 @@ test "narrowing an appended query matches a full rescan" {
     let compared: u64 = 0u64
     let k: u64 = 1u64
     while k < queries.len() {
-        let prev = matching_all(queries[k - 1u64], items.view_of())
+        let prev = indices(matching_all(queries[k - 1u64], items.view_of()).view_of())
         let narrowed = narrow(queries[k], items.view_of(), prev.view_of(), 99u64)
         let full = rank(queries[k], items.view_of(), 99u64)
         assert narrowed.len() == full.len()
@@ -427,6 +637,29 @@ test "narrowing an appended query matches a full rescan" {
     assert compared == 3u64
 }
 
+test "the scores top ranks on are the ones the scan produced" {
+    // Regression: `top` used to call `score` again for every candidate, which
+    // doubled the per-keystroke cost. The two must agree exactly.
+    let items = fixture()
+    let all = matching_all("f", items.view_of())
+    let shown = top(items.view_of(), all.view_of(), 99u64)
+    assert shown.len() == all.len()
+    let i: u64 = 0u64
+    while i < shown.len() {
+        let j: u64 = 0u64
+        let found = false
+        while j < all.len() {
+            if all[j].index == shown[i].index {
+                assert all[j].score == shown[i].score
+                found = true
+            }
+            j += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+}
+
 test "the candidate set is never truncated by the display limit" {
     let items = fixture()
     // Every fixture item contains an 'e' somewhere, so "e" matches broadly.
@@ -440,7 +673,7 @@ test "the candidate set is never truncated by the display limit" {
 
 test "narrowing from a display-limited set would lose matches, so it is not done that way" {
     let items = fixture()
-    let full_set = matching_all("e", items.view_of())
+    let full_set = indices(matching_all("e", items.view_of()).view_of())
     let truncated: Vec<u64> = [full_set[0]]
     // Narrowing from one displayed row finds at most that row...
     let from_truncated = matching_within("er", items.view_of(), truncated.view_of())
@@ -506,7 +739,113 @@ test "an app still loses to a file whose name matches far better" {
 test "frecency can lift a folder you use back above a pane you never open" {
     let pane = quick.catalog.Item.new(.Setting, "Mouse & Touchpad", "", "gnome-control-center mouse", "")
     let mine = quick.catalog.Item.new(.Folder, "mouse", "/home/x/mouse", "/home/x/mouse", "")
-    mine.boost = quick.frecency.MAX_BONUS
+    mine.frec = quick.frecency.MAX_BONUS
     let m = quick.catalog.mask_of("mouse")
     assert (score("mouse", m, mine) ?? 0i64) > (score("mouse", m, pane) ?? 0i64)
+}
+
+test "the catalog boost and the frecency boost weigh the same and add up" {
+    // Regression: `apply_boosts` wrote the frecency bonus over `Item.boost`,
+    // erasing the priority-folder boost entirely. They are separate fields now,
+    // and scoring must read both.
+    let m = quick.catalog.mask_of("x")
+    let only_boost = quick.catalog.Item.new(.File, "x", "", "/a/x", "")
+    only_boost.boost = 60i64
+    let only_frec = quick.catalog.Item.new(.File, "x", "", "/b/x", "")
+    only_frec.frec = 60i64
+    let both = quick.catalog.Item.new(.File, "x", "", "/c/x", "")
+    both.boost = 60i64
+    both.frec = 60i64
+    let a = score("x", m, only_boost) ?? 0i64
+    let b = score("x", m, only_frec) ?? 0i64
+    let c = score("x", m, both) ?? 0i64
+    assert a == b
+    assert c == a + 60i64
+}
+
+test "a multi-word query matches in any order" {
+    // Regression: the space was a literal byte, so "code visual" found nothing
+    // and the panel fell through to the web row.
+    let items = fixture()
+    let forward = titles(rank("code visual", items.view_of(), 5u64), items.view_of())
+    assert forward.len() == 1u64 && forward[0] == "Visual Studio Code"
+    let backward = titles(rank("visual code", items.view_of(), 5u64), items.view_of())
+    assert backward.len() == 1u64 && backward[0] == "Visual Studio Code"
+    // Every token must hit: one miss rejects the item.
+    assert rank("zzz visual", items.view_of(), 5u64).len() == 0u64
+    // Repeated spaces are not empty tokens.
+    let spaced = titles(rank("  visual   code  ", items.view_of(), 5u64), items.view_of())
+    assert spaced.len() == 1u64 && spaced[0] == "Visual Studio Code"
+}
+
+test "a multi-word score sits in the weakest token's tier" {
+    // "visual" prefixes the name, "code" only starts a later word, so the pair
+    // scores in the word tier — never in the prefix tier the strong token alone
+    // would have reached.
+    let it = quick.catalog.Item.new(.File, "Visual Studio Code", "", "/x/vsc", "")
+    let pair = Scored.of(Query.of("visual code"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert pair.score >= T_WORD && pair.score < T_PREFIX
+}
+
+test "the matched run comes back with the score" {
+    let it = quick.catalog.Item.new(.App, "Visual Studio Code", "", "code", "")
+    let pre = Scored.of(Query.of("vis"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert pre.hit_at == 0u64 && pre.hit_len == 3u64
+    assert hit_offsets(pre).len() == 3u64
+    assert hit_offsets(pre)[0] == 0u64 && hit_offsets(pre)[2] == 2u64
+
+    // A word-start hit reports the word's offset, so "stu" underlines "Stu".
+    let mid = Scored.of(Query.of("stu"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert mid.hit_at == 7u64 && mid.hit_len == 3u64
+
+    // A mid-word substring starts where `index_of` found it.
+    let sub = Scored.of(Query.of("isual"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert sub.hit_at == 1u64 && sub.hit_len == 5u64
+
+    // A subsequence and an initialism highlight nothing rather than scattering
+    // single-byte runs across the row.
+    let seq = Scored.of(Query.of("vsd"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert seq.hit_len == 0u64
+    assert hit_offsets(seq).is_empty()
+    let ini = Scored.of(Query.of("vsc"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
+    assert ini.hit_len == 0u64
+}
+
+test "what you picked last time for this query leads, even losing on tier" {
+    let items: Vec<quick.catalog.Item> = [
+        quick.catalog.Item.new(.App, "Chrome", "", "google-chrome", ""),
+        quick.catalog.Item.new(.App, "Characters", "", "gnome-characters", ""),
+    ]
+    // "ch" prefixes both, and "Chrome" is the shorter title, so pin the test on
+    // an item that genuinely loses: give Characters the win on frecency.
+    items[1].frec = quick.frecency.MAX_BONUS
+    let before = rank("ch", items.view_of(), 5u64)
+    assert items[before[0].index].title == "Characters"
+
+    let store = quick.frecency.Store.new()
+    store.record_pair("ch", "google-chrome", 0i64)
+    let after = rank("ch", items.view_of(), 5u64)
+    apply_learned(mut after, items.view_of(), store, "ch", 0i64)
+    assert items[after[0].index].title == "Chrome"
+    assert after.len() == before.len()
+
+    // An unseen query is untouched.
+    let other = rank("ch", items.view_of(), 5u64)
+    apply_learned(mut other, items.view_of(), store, "chr", 0i64)
+    assert items[other[0].index].title == "Characters"
+}
+
+test "a learned pick still loses to a name that is exactly what you typed" {
+    // The Top Hit boost is above LAUNCHABLE plus a tier, but not unbounded:
+    // "novel texts.md" only subsequence-matches "notes", three tiers down, and
+    // no amount of habit should hide the file actually named what you typed.
+    let items: Vec<quick.catalog.Item> = [
+        quick.catalog.Item.new(.File, "novel texts.md", "", "/x/old.md", ""),
+        quick.catalog.Item.new(.File, "notes", "", "/x/notes", ""),
+    ]
+    let store = quick.frecency.Store.new()
+    store.record_pair("notes", "/x/old.md", 0i64)
+    let rows = rank("notes", items.view_of(), 5u64)
+    apply_learned(mut rows, items.view_of(), store, "notes", 0i64)
+    assert items[rows[0].index].title == "notes"
 }
