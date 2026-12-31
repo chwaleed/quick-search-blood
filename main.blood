@@ -83,6 +83,30 @@ struct State {
     /// Wall clock sampled when the panel is shown, so `refresh` stays free of
     /// the clock service and remains testable.
     now_ns: i64 = 0i64
+    /// The height the window is actually set to, which only ever grows while a
+    /// query is being typed. See `settle_height`.
+    panel_h: f32 = quick.panel.FIELD_H
+}
+
+/// Updates the window height for the current rows, growing but never shrinking
+/// until the query is cleared or the panel hides.
+///
+/// Every height change is an X11 configure and a wgpu swapchain rebuild. Doing
+/// that on each keystroke is what made typing jitter: a query passes through
+/// result counts of 9, 4, 7, 2 while you type it, and the panel lurched at
+/// every one. Typing almost always narrows, so with this the panel reaches its
+/// size within the first keystroke or two and then holds still for the rest of
+/// the query. The cost is some empty background once a query narrows a lot,
+/// which is invisible against a uniform panel.
+fn settle_height(mut s: State) {
+    let want = quick.panel.height_for(s.rows.view_of())
+    if s.query.trim().is_empty() {
+        // A cleared query is a deliberate reset, so shrinking here is expected
+        // rather than jitter.
+        s.panel_h = want
+    } else if want > s.panel_h {
+        s.panel_h = want
+    }
 }
 
 /// How many paths the file index holds. A real home directory overruns any
@@ -203,6 +227,7 @@ fn refresh(mut s: State) {
         s.last_query = ""
         s.last_hits = []
         fill_recents(mut s)
+        settle_height(mut s)
         return
     }
 
@@ -277,12 +302,13 @@ fn refresh(mut s: State) {
         kind: .Web
     })
     s.picks.push(SYNTHETIC)
+    settle_height(mut s)
 }
 
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "quick", ui.app.WindowSpec {
         kind: ui.app.WindowKind.FloatingPanel {
-            size: ui.Size { w: quick.panel.WIDTH, h: quick.panel.height_for(s.rows.view_of(), s.selected) }
+            size: ui.Size { w: quick.panel.WIDTH, h: s.panel_h }
             focus: ui.PanelFocus.Activating
             visible: s.visible
         }
@@ -920,4 +946,43 @@ test "a learned query-and-result pair sticks after one correction" {
     s.frec.record_pair("ch", teach, 0i64)
     refresh(mut s)
     assert s.rows[0].title != before
+}
+
+test "the panel does not resize while a query is being typed" {
+    // Reported as jitter: every height change is an X11 configure and a wgpu
+    // swapchain rebuild, and a query passes through many result counts on the
+    // way in ("f" matches hundreds, "firefo" matches one).
+    let s = State {}
+    let i: u64 = 0u64
+    while i < 40u64 {
+        s.items.push(quick.catalog.Item.new(.App, "fire${i}", "", "fire${i}", ""))
+        i += 1u64
+    }
+    s.items.push(quick.catalog.Item.new(.App, "firefox", "", "firefox", ""))
+
+    s.query = "f"
+    refresh(mut s)
+    let settled = s.panel_h
+
+    // Narrowing keystroke by keystroke must not move it.
+    s.query = "fi"
+    refresh(mut s)
+    assert s.panel_h == settled
+    s.query = "fir"
+    refresh(mut s)
+    assert s.panel_h == settled
+    s.query = "firefox"
+    refresh(mut s)
+    assert s.panel_h == settled
+
+    // Nor may moving the selection, which used to resize across a section
+    // boundary.
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Next, mut cmds)
+    assert s.panel_h == settled
+
+    // Clearing the query is a deliberate reset, so it may shrink.
+    s.query = ""
+    refresh(mut s)
+    assert s.panel_h < settled
 }

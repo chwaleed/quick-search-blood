@@ -35,22 +35,34 @@ pub fn Kind.section(k: quick.catalog.Kind) -> str {
 
 /// Window height for a result count: just the field when empty, otherwise the
 /// field plus the visible rows and their section headers.
-pub fn height_for(rows: [Row], selected: u64) -> f32 {
+pub fn height_for(rows: [Row]) -> f32 {
     if rows.len() == 0u64 { return FIELD_H }
-    // Measure the window `render` actually draws, not `rows[0..MAX_ROWS]`.
-    // The two disagreed the moment the list scrolled: the drawn window could
-    // start mid-run and so contain one more section header than the first nine
-    // rows did, and the window was sized a header short — clipping the bottom
-    // row by 26pt whenever the selection moved past row 8.
-    let top = scroll_top(selected, rows.len())
-    let last = if rows.len() > top + MAX_ROWS { top + MAX_ROWS } else { rows.len() }
-    let headers: u64 = 0u64
-    let i = top
-    while i < last {
-        if i == top || rows[i].kind != rows[i - 1u64].kind { headers += 1u64 }
-        i += 1u64
+    let shown = if rows.len() > MAX_ROWS { MAX_ROWS } else { rows.len() }
+
+    // Header count is the WORST CASE over every scroll position, not the count
+    // for the window currently drawn.
+    //
+    // Measuring the drawn window fixed a clipped bottom row but made the height
+    // depend on the selection, so arrowing across a section boundary resized
+    // the panel. A resize is an X11 configure and a swapchain rebuild, which is
+    // precisely what the jitter was. Reserving the maximum costs at most one
+    // header of empty background at some scroll positions, and in exchange the
+    // panel never changes size while you move around in it.
+    let worst: u64 = 0u64
+    let max_top = if rows.len() > MAX_ROWS { rows.len() - MAX_ROWS } else { 0u64 }
+    let top: u64 = 0u64
+    while top <= max_top {
+        let last = if rows.len() > top + MAX_ROWS { top + MAX_ROWS } else { rows.len() }
+        let headers: u64 = 0u64
+        let i = top
+        while i < last {
+            if i == top || rows[i].kind != rows[i - 1u64].kind { headers += 1u64 }
+            i += 1u64
+        }
+        if headers > worst { worst = headers }
+        top += 1u64
     }
-    FIELD_H + (last - top).to_f32() * ROW_H + headers.to_f32() * HEADER_H + 10.0
+    FIELD_H + shown.to_f32() * ROW_H + worst.to_f32() * HEADER_H + 10.0
 }
 
 /// Clamps a selection into range, keeping 0 for an empty list.
@@ -156,7 +168,7 @@ pub fn render<Msg>(
 
 test "an empty result list leaves only the query field" {
     let rows: Vec<Row> = []
-    assert height_for(rows.view_of(), 0u64) == FIELD_H
+    assert height_for(rows.view_of()) == FIELD_H
 }
 
 test "height grows with rows and counts one header per kind run" {
@@ -167,7 +179,7 @@ test "height grows with rows and counts one header per kind run" {
     ]
     // Two kind runs, so two headers.
     let want = FIELD_H + 3.0 * ROW_H + 2.0 * HEADER_H + 10.0
-    assert height_for(rows.view_of(), 0u64) == want
+    assert height_for(rows.view_of()) == want
 }
 
 test "selection clamps into range" {
@@ -192,11 +204,11 @@ test "every kind has a section label" {
     assert quick.panel.Kind.section(.Web) == "WEB SEARCH"
 }
 
-test "the measured height matches the window that is actually drawn" {
-    // Regression: height_for measured rows[0..9] while render draws
-    // rows[scroll_top..+9]. Once the list scrolled past a kind boundary the
-    // drawn window held one more header than the measured one, and the last
-    // row was clipped by exactly HEADER_H.
+test "the height never changes with the selection, and always fits what is drawn" {
+    // Two invariants, together. Sizing to the drawn window fixed a clipped
+    // bottom row but made the height follow the selection, so arrowing across
+    // a section boundary resized the window — an X11 configure and a swapchain
+    // rebuild per keypress, which is what the jitter was.
     let rows: Vec<Row> = []
     rows.push(Row { title: "calc", subtitle: "=", kind: .Calc })
     let i: u64 = 0u64
@@ -207,15 +219,13 @@ test "the measured height matches the window that is actually drawn" {
     rows.push(Row { title: "f", subtitle: "", kind: .File })
     rows.push(Row { title: "web", subtitle: "", kind: .Web })
 
-    // Unscrolled: Calc + App runs inside the first nine rows.
-    let top0 = height_for(rows.view_of(), 0u64)
-    // Scrolled to the end: the window starts mid-App and ends App/File/Web.
-    let tail = height_for(rows.view_of(), rows.len() - 1u64)
-    assert tail > top0
-
-    // Whatever the selection, the height equals what render lays out.
+    let fixed = height_for(rows.view_of())
     let sel: u64 = 0u64
     while sel < rows.len() {
+        // Independent of selection.
+        assert height_for(rows.view_of()) == fixed
+
+        // And never smaller than the window render lays out at this selection.
         let top = scroll_top(sel, rows.len())
         let last = if rows.len() > top + MAX_ROWS { top + MAX_ROWS } else { rows.len() }
         let headers: u64 = 0u64
@@ -224,8 +234,8 @@ test "the measured height matches the window that is actually drawn" {
             if j == top || rows[j].kind != rows[j - 1u64].kind { headers += 1u64 }
             j += 1u64
         }
-        let want = FIELD_H + (last - top).to_f32() * ROW_H + headers.to_f32() * HEADER_H + 10.0
-        assert height_for(rows.view_of(), sel) == want
+        let drawn = FIELD_H + (last - top).to_f32() * ROW_H + headers.to_f32() * HEADER_H + 10.0
+        assert fixed >= drawn
         sel += 1u64
     }
 }
