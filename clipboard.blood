@@ -1,0 +1,207 @@
+/// Clipboard history: what you copied, newest first, searchable.
+///
+/// **Memory only, deliberately.** Everything else quick remembers is written
+/// to disk, but a clipboard carries passwords, tokens and recovery codes, and
+/// a launcher that quietly persists them to a plaintext file in your home
+/// directory is a liability dressed as a feature. History therefore lives for
+/// the lifetime of the daemon and dies with it; logging out clears it.
+///
+/// The X11 side is in `x11_panel.c`: X11 has no clipboard daemon, so reading
+/// the clipboard means asking its current owner to convert the selection and
+/// collecting the answer later.
+namespace quick.clipboard
+
+/// How many entries are kept. Beyond this the oldest is dropped.
+pub const CAP: u64 = 64u64
+
+/// Longest entry kept whole. A copied file or a base64 blob is not something
+/// anyone scrolls a launcher to find, and keeping megabytes of it resident is
+/// pure cost.
+pub const MAX_LEN: u64 = 4096u64
+
+pub struct Clip {
+    pub text: str
+    pub at_ns: i64
+}
+
+pub struct History {
+    pub entries: Vec<Clip>
+}
+
+pub fn History.new() -> History { History { entries: [] } }
+
+pub fn History.len(h: History) -> u64 { h.entries.len() }
+
+/// Records `text` as the newest entry.
+///
+/// Re-copying something already in the history MOVES it to the front rather
+/// than duplicating it: the clipboard is polled, so the same value is observed
+/// repeatedly, and without this the history would fill with one entry.
+pub fn History.push(mut h: History, text: str, now_ns: i64) {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > MAX_LEN { return }
+
+    // Drop any existing copy, then insert at the front.
+    let kept: Vec<Clip> = []
+    let i: u64 = 0u64
+    while i < h.entries.len() {
+        if h.entries[i].text != t { kept.push(Clip { text: h.entries[i].text.clone(), at_ns: h.entries[i].at_ns }) }
+        i += 1u64
+    }
+    h.entries = [Clip { text: t.clone(), at_ns: now_ns }]
+    let j: u64 = 0u64
+    while j < kept.len() && h.entries.len() < CAP {
+        h.entries.push(Clip { text: kept[j].text.clone(), at_ns: kept[j].at_ns })
+        j += 1u64
+    }
+}
+
+/// A one-line label for an entry: the first line, with runs of whitespace
+/// collapsed so a copied paragraph does not render as a row of gaps.
+pub fn label(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let space = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 || c == 9u8 || c == 32u8 {
+            // A multi-byte character can never contain an ASCII byte, so
+            // testing bytes here cannot split one.
+            space = true
+        } else {
+            if space && out.len() > 0u64 { out.push_byte(32u8) }
+            space = false
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// How many characters of the entry the subtitle shows.
+pub const PREVIEW: u64 = 48u64
+
+/// The history as searchable items, newest first.
+///
+/// The TITLE is the collapsed first line, so the row reads; the ACTION is the
+/// full text, because that is what gets copied back. Both the label and the
+/// body are searchable, so you can find a clip by any word in it.
+pub fn History.items(h: History) -> Vec<quick.catalog.Item> {
+    let out: Vec<quick.catalog.Item> = []
+    let i: u64 = 0u64
+    while i < h.entries.len() {
+        let full = h.entries[i].text.clone()
+        let one = label(full)
+        let shown = if one.len() > PREVIEW { trim_to(one, PREVIEW) } else { one.clone() }
+        out.push(quick.catalog.Item.new(
+            quick.catalog.Kind.Clip,
+            move shown,
+            "Clipboard",
+            move full,
+            one
+        ))
+        i += 1u64
+    }
+    out
+}
+
+/// `s` cut to at most `cap` bytes, never through a character.
+priv fn trim_to(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    let at = cap
+    // Back up off a continuation byte so the cut lands on a boundary.
+    while at > 0u64 && (s.byte(at) & 192u8) == 128u8 { at -= 1u64 }
+    if at == 0u64 { return s.clone() }
+    "${s[0u64..at]}…"
+}
+
+test "the newest copy leads" {
+    let h = History.new()
+    h.push("first", 1i64)
+    h.push("second", 2i64)
+    assert h.len() == 2u64
+    assert h.entries[0].text == "second"
+    assert h.entries[1].text == "first"
+}
+
+test "re-copying moves an entry to the front instead of duplicating it" {
+    // The clipboard is polled, so the same value is seen over and over.
+    // Without this the history would fill with one entry.
+    let h = History.new()
+    h.push("alpha", 1i64)
+    h.push("beta", 2i64)
+    h.push("alpha", 3i64)
+    assert h.len() == 2u64
+    assert h.entries[0].text == "alpha"
+    assert h.entries[0].at_ns == 3i64
+    assert h.entries[1].text == "beta"
+}
+
+test "empty, blank and oversized copies are ignored" {
+    let h = History.new()
+    h.push("", 1i64)
+    h.push("   \n\t ", 2i64)
+    let big = ""
+    let i: u64 = 0u64
+    while i < MAX_LEN + 10u64 {
+        big.push("x")
+        i += 1u64
+    }
+    h.push(big, 3i64)
+    assert h.len() == 0u64
+}
+
+test "history is capped and drops the oldest" {
+    let h = History.new()
+    let i: u64 = 0u64
+    while i < CAP + 20u64 {
+        h.push("clip ${i}", i.to_i64())
+        i += 1u64
+    }
+    assert h.len() == CAP
+    // The newest survived, the oldest did not.
+    assert h.entries[0].text == "clip ${CAP + 19u64}"
+    let j: u64 = 0u64
+    while j < h.entries.len() {
+        assert h.entries[j].text != "clip 0"
+        j += 1u64
+    }
+}
+
+test "a label collapses newlines and tabs into single spaces" {
+    assert label("one\ntwo") == "one two"
+    assert label("a\t\tb") == "a b"
+    assert label("  lead and trail  ") == "lead and trail"
+    assert label("single") == "single"
+    assert label("") == ""
+    // Multi-byte text survives: an ASCII test cannot split a UTF-8 character.
+    assert label("café\nmünchen") == "café münchen"
+}
+
+test "items carry the full text to copy back, and search by content" {
+    let h = History.new()
+    h.push("ssh user@host -p 2222", 1i64)
+    let items = h.items()
+    assert items.len() == 1u64
+    assert items[0].kind is .Clip
+    assert items[0].action == "ssh user@host -p 2222"
+    assert items[0].subtitle == "Clipboard"
+    // Findable by a word from the middle of the clip.
+    assert items[0].name.contains("user@host")
+}
+
+test "a long entry is previewed without splitting a character" {
+    let h = History.new()
+    let long = ""
+    let i: u64 = 0u64
+    while i < 40u64 {
+        long.push("héllo ")
+        i += 1u64
+    }
+    h.push(long, 1i64)
+    let items = h.items()
+    assert items.len() == 1u64
+    // Truncated for display, but the full text is still what gets copied.
+    assert items[0].title.len() <= PREVIEW + 4u64
+    assert items[0].action.len() > PREVIEW
+}

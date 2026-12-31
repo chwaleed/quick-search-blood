@@ -271,6 +271,7 @@ priv fn gdbus(bus: str, dest: str, call: str) -> str {
 /// gated on an exact title match before they are indexed — see the slice notes.
 pub fn system_items() -> Vec<quick.catalog.Item> {
     let out: Vec<quick.catalog.Item> = []
+    // Every one of these is guarded: see `catalog.Item.guarded`.
     let login = "org.freedesktop.login1"
     out.push(quick.catalog.Item.new(
         .Setting, "Lock Screen", "Session",
@@ -297,6 +298,11 @@ pub fn system_items() -> Vec<quick.catalog.Item> {
         gdbus("system", login, "Manager.PowerOff false"),
         "shutdown halt",
     ))
+    let i: u64 = 0u64
+    while i < out.len() {
+        out[i].guarded = true
+        i += 1u64
+    }
     out
 }
 

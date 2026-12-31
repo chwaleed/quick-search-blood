@@ -88,13 +88,20 @@ it. `./quick uninstall` removes both the binding and the autostart entry.
 | Key | Action |
 |---|---|
 | <kbd>↓</kbd> / <kbd>↑</kbd> | Move the selection |
-| <kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd> | The same, without leaving the home row |
 | <kbd>PgDn</kbd> / <kbd>PgUp</kbd> | Move a whole visible page |
 | <kbd>Tab</kbd> | Complete the query to the selected title and keep typing |
 | <kbd>Enter</kbd> | Open the selected result |
-| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Open the folder containing it |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Reveal it in the file manager |
+| <kbd>Ctrl</kbd>+<kbd>Insert</kbd> | Copy the result — path, command, or calculator answer |
+| <kbd>Shift</kbd>+<kbd>Del</kbd> | Move the selected file or folder to the trash |
 | <kbd>Esc</kbd> | Clear the query, or hide when already empty |
 | Click outside | Hide, the way Spotlight does |
+
+Only non-`Char` keys can be bound: the query field is a focused text input and
+consumes every character key, modifiers included, before a window-scope
+shortcut sees it. That is why copy is <kbd>Ctrl</kbd>+<kbd>Insert</kbd> rather
+than <kbd>Ctrl</kbd>+<kbd>C</kbd>, which the field uses to copy the typed
+query.
 
 ## What it searches
 

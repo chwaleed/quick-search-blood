@@ -11,6 +11,8 @@ pub enum Kind {
     Folder
     File
     Command
+    /// A clipboard history entry. See `quick.clipboard`.
+    Clip
     Web
 }
 
@@ -23,6 +25,10 @@ pub fn Kind.weight(k: Kind) -> i64 {
         .Folder => 40i64
         .File => 30i64
         .Command => 20i64
+        // Low: a clip matches on its CONTENT, so without a small weight a
+        // copied paragraph would outrank the app you were actually reaching
+        // for whenever it happened to contain the word.
+        .Clip => 15i64
         .Calc => 0i64
         .Web => 0i64
     }
@@ -64,6 +70,12 @@ pub struct Item {
     pub mask: u64
     /// Launch under a terminal emulator.
     pub terminal: bool = false
+    /// Only offer this item on a deliberate query.
+    ///
+    /// "Power Off" and "Restart" sit one Enter away from losing your work. A
+    /// launcher that surfaces them on a loose fuzzy match is a trap: typing
+    /// "po" and hitting Enter must not shut the machine down. See `guard_ok`.
+    pub guarded: bool = false
     /// Within-tier bonus. Used to float the folders people actually keep
     /// things in — Downloads, Pictures, Documents — above the rest of the home
     /// directory. Deliberately small: it reorders items *inside* a match tier

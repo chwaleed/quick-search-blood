@@ -63,6 +63,7 @@ pub fn Kind.section(k: quick.catalog.Kind) -> str {
         .Folder => "FOLDERS"
         .File => "FILES"
         .Command => "COMMANDS"
+        .Clip => "CLIPBOARD"
         .Web => "WEB SEARCH"
     }
 }

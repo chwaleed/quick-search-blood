@@ -211,6 +211,9 @@ pub fn plan(it: quick.catalog.Item, term: str) -> Vec<str> {
         // cost is that a pipe or a redirect is not available, which is what a
         // terminal is for.
         .Command => argv_of(it.action)
+        // A clip is copied back, not launched. The daemon owns the X11
+        // selection directly, so there is no argv for this.
+        .Clip => []
         .Web => ["xdg-open", web_url(it.action)]
     }
 }
@@ -535,3 +538,25 @@ test "the terminal list prefers TERMINAL and always ends at xterm" {
     assert unset[0] == "x-terminal-emulator"
     assert unset[3] == "xterm"
 }
+
+/// The text Ctrl+C should put on the clipboard for `it`. Empty when copying
+/// makes no sense for that kind.
+///
+/// A `.Calc` row returns "" on purpose: the Item never carries the answer —
+/// the calculator row is synthetic and its title IS the formatted result — so
+/// the panel supplies that text instead.
+pub fn clipboard_text(it: quick.catalog.Item) -> str {
+    match it.kind {
+        .File => it.action.clone()
+        .Folder => it.action.clone()
+        .App => it.action.clone()
+        .Setting => it.action.clone()
+        .Command => it.action.clone()
+        // A clip copies its own full text back, which is what makes the
+        // history useful at all.
+        .Clip => it.action.clone()
+        .Web => web_url(it.action)
+        .Calc => ""
+    }
+}
+

@@ -355,3 +355,218 @@ uint64_t quick_x11_round(uint64_t wid, uint64_t radius) {
     q_apply_round(c, w, gw, gh, (uint32_t)radius);
     return 1;
 }
+
+// ---------------------------------------------------------------------------
+// CLIPBOARD
+//
+// X11 has no clipboard daemon: the "clipboard" is a protocol where one client
+// OWNS a selection and every paste is a round trip to that owner. So copying
+// is not a call, it is a commitment — we must hold the selection and answer
+// SelectionRequest for as long as the text should remain pastable.
+//
+// This is why copy could not be done through pkg/ui: it hands out no window
+// to own a selection with, and no hook to answer requests from. We own a
+// dedicated unmapped window on our own connection instead, and `pump` is
+// called once per daemon turn to service whatever arrived.
+//
+// Reading the clipboard (for history) is the mirror image: ask the current
+// owner to convert its selection into a property on our window, then collect
+// the answer when it arrives. XFIXES would notify us of changes, but its
+// headers are not installed here, so the daemon polls instead.
+
+#define Q_CLIP_MAX 65536
+
+static xcb_window_t q_owner_win = 0;
+static uint8_t *q_clip_text = NULL;     // what WE published
+static size_t   q_clip_len  = 0;
+static uint8_t *q_clip_seen = NULL;     // what we last READ from someone else
+static size_t   q_clip_seen_len = 0;
+static int      q_clip_fresh = 0;       // a newly observed value is waiting
+
+typedef struct {
+    xcb_atom_t clipboard, utf8, targets, timestamp, prop, text, plain;
+} QClipAtoms;
+static QClipAtoms q_ca;
+static int q_ca_ready = 0;
+
+static void q_clip_atoms(xcb_connection_t *c) {
+    if (q_ca_ready) return;
+    q_ca_ready = 1;
+    q_ca.clipboard = q_atom(c, "CLIPBOARD");
+    q_ca.utf8      = q_atom(c, "UTF8_STRING");
+    q_ca.targets   = q_atom(c, "TARGETS");
+    q_ca.timestamp = q_atom(c, "TIMESTAMP");
+    q_ca.prop      = q_atom(c, "QUICK_CLIPBOARD");
+    q_ca.text      = q_atom(c, "TEXT");
+    q_ca.plain     = q_atom(c, "text/plain;charset=utf-8");
+}
+
+// A 1x1 unmapped window, created once, purely to hold the selection.
+static xcb_window_t q_owner(xcb_connection_t *c, xcb_screen_t *scr) {
+    if (q_owner_win) return q_owner_win;
+    q_owner_win = xcb_generate_id(c);
+    uint32_t mask = XCB_CW_EVENT_MASK;
+    uint32_t vals[1] = { XCB_EVENT_MASK_PROPERTY_CHANGE };
+    xcb_create_window(c, XCB_COPY_FROM_PARENT, q_owner_win, scr->root,
+                      -10, -10, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      scr->root_visual, mask, vals);
+    xcb_flush(c);
+    return q_owner_win;
+}
+
+// Publishes `text` on the CLIPBOARD selection. Returns 1 when we became the
+// owner. The text is held until replaced or until another client takes the
+// selection from us.
+uint64_t quick_x11_clipboard_set(const uint8_t *text, uint64_t len) {
+    xcb_connection_t *c = q_conn();
+    if (!c || !text || len == 0 || len > Q_CLIP_MAX) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    q_clip_atoms(c);
+    xcb_window_t w = q_owner(c, scr);
+    if (!w || q_ca.clipboard == XCB_ATOM_NONE) return 0;
+
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, text, len);
+    free(q_clip_text);
+    q_clip_text = copy;
+    q_clip_len = (size_t)len;
+
+    xcb_set_selection_owner(c, w, q_ca.clipboard, XCB_CURRENT_TIME);
+    xcb_flush(c);
+    xcb_get_selection_owner_reply_t *r =
+        xcb_get_selection_owner_reply(c, xcb_get_selection_owner(c, q_ca.clipboard), NULL);
+    int ok = r && r->owner == w;
+    free(r);
+    return ok ? 1 : 0;
+}
+
+static void q_send_notify(xcb_connection_t *c, xcb_selection_request_event_t *rq, xcb_atom_t prop) {
+    xcb_selection_notify_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.response_type = XCB_SELECTION_NOTIFY;
+    ev.time = rq->time;
+    ev.requestor = rq->requestor;
+    ev.selection = rq->selection;
+    ev.target = rq->target;
+    ev.property = prop;
+    xcb_send_event(c, 0, rq->requestor, 0, (const char *)&ev);
+    xcb_flush(c);
+}
+
+// Answers one paste. Refusing is `property = None`, which is how a requestor
+// learns to try a different target rather than hanging.
+static void q_serve_request(xcb_connection_t *c, xcb_selection_request_event_t *rq) {
+    if (!q_clip_text || rq->property == XCB_ATOM_NONE) {
+        q_send_notify(c, rq, XCB_ATOM_NONE);
+        return;
+    }
+    if (rq->target == q_ca.targets) {
+        xcb_atom_t list[5] = { q_ca.targets, q_ca.timestamp, q_ca.utf8, XCB_ATOM_STRING, q_ca.plain };
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, rq->requestor, rq->property,
+                            XCB_ATOM_ATOM, 32, 5, list);
+        q_send_notify(c, rq, rq->property);
+        return;
+    }
+    if (rq->target == q_ca.timestamp) {
+        uint32_t t = XCB_CURRENT_TIME;
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, rq->requestor, rq->property,
+                            XCB_ATOM_INTEGER, 32, 1, &t);
+        q_send_notify(c, rq, rq->property);
+        return;
+    }
+    if (rq->target == q_ca.utf8 || rq->target == XCB_ATOM_STRING ||
+        rq->target == q_ca.text || rq->target == q_ca.plain) {
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, rq->requestor, rq->property,
+                            rq->target == XCB_ATOM_STRING ? XCB_ATOM_STRING : q_ca.utf8,
+                            8, (uint32_t)q_clip_len, q_clip_text);
+        q_send_notify(c, rq, rq->property);
+        return;
+    }
+    q_send_notify(c, rq, XCB_ATOM_NONE);
+}
+
+static void q_collect_value(xcb_connection_t *c) {
+    xcb_get_property_reply_t *r = xcb_get_property_reply(
+        c, xcb_get_property(c, 1, q_owner_win, q_ca.prop, XCB_GET_PROPERTY_TYPE_ANY, 0, Q_CLIP_MAX / 4), NULL);
+    if (!r) return;
+    int n = xcb_get_property_value_length(r);
+    if (n > 0 && n <= Q_CLIP_MAX) {
+        const uint8_t *v = (const uint8_t *)xcb_get_property_value(r);
+        int same = (q_clip_seen && (size_t)n == q_clip_seen_len &&
+                    memcmp(v, q_clip_seen, (size_t)n) == 0);
+        if (!same) {
+            uint8_t *copy = (uint8_t *)malloc((size_t)n);
+            if (copy) {
+                memcpy(copy, v, (size_t)n);
+                free(q_clip_seen);
+                q_clip_seen = copy;
+                q_clip_seen_len = (size_t)n;
+                q_clip_fresh = 1;
+            }
+        }
+    }
+    free(r);
+}
+
+// Services pending selection traffic. Call once per daemon turn; it never
+// blocks. Returns the number of events handled.
+uint64_t quick_x11_clipboard_pump(void) {
+    xcb_connection_t *c = q_conn();
+    if (!c) return 0;
+    q_clip_atoms(c);
+    uint64_t n = 0;
+    xcb_generic_event_t *e;
+    while ((e = xcb_poll_for_event(c)) != NULL) {
+        switch (e->response_type & 0x7f) {
+            case XCB_SELECTION_REQUEST:
+                q_serve_request(c, (xcb_selection_request_event_t *)e);
+                n++;
+                break;
+            case XCB_SELECTION_NOTIFY: {
+                xcb_selection_notify_event_t *sn = (xcb_selection_notify_event_t *)e;
+                if (sn->property != XCB_ATOM_NONE) q_collect_value(c);
+                n++;
+                break;
+            }
+            case XCB_SELECTION_CLEAR:
+                // Someone else copied. Our text is no longer pastable, and
+                // holding it would mean answering with stale content.
+                free(q_clip_text);
+                q_clip_text = NULL;
+                q_clip_len = 0;
+                n++;
+                break;
+            default: break;
+        }
+        free(e);
+    }
+    return n;
+}
+
+// Asks the current owner for the clipboard as UTF-8. The answer arrives later,
+// through `pump`; collect it with `clipboard_take`.
+uint64_t quick_x11_clipboard_request(void) {
+    xcb_connection_t *c = q_conn();
+    if (!c) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+    q_clip_atoms(c);
+    xcb_window_t w = q_owner(c, scr);
+    if (!w || q_ca.clipboard == XCB_ATOM_NONE || q_ca.utf8 == XCB_ATOM_NONE) return 0;
+    xcb_convert_selection(c, w, q_ca.clipboard, q_ca.utf8, q_ca.prop, XCB_CURRENT_TIME);
+    xcb_flush(c);
+    return 1;
+}
+
+// Copies a newly observed clipboard value into `out`, returning its length.
+// Returns 0 when nothing new has arrived since the last call, so the caller
+// can poll freely without re-recording the same text.
+uint64_t quick_x11_clipboard_take(uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0 || !q_clip_fresh || !q_clip_seen) return 0;
+    size_t n = q_clip_seen_len < cap ? q_clip_seen_len : (size_t)cap;
+    memcpy(out, q_clip_seen, n);
+    q_clip_fresh = 0;
+    return (uint64_t)n;
+}

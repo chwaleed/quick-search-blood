@@ -19,6 +19,15 @@ pub extern service X11 {
     /// Clips the window to a rounded rectangle. Re-applies only on a geometry
     /// change, so it is cheap to call every turn.
     fn round_corners(wid: u64, radius: u64) -> u64 = "quick_x11_round"
+    /// Publishes `text` on the X11 CLIPBOARD selection and holds it.
+    fn clipboard_set(text: [u8]) -> u64 = "quick_x11_clipboard_set"
+    /// Services pending selection traffic. Must be called every turn, or a
+    /// paste from another application hangs waiting for us to answer.
+    fn clipboard_pump() -> u64 = "quick_x11_clipboard_pump"
+    /// Asks the current owner for the clipboard; the answer arrives later.
+    fn clipboard_request() -> u64 = "quick_x11_clipboard_request"
+    /// Collects a newly observed clipboard value, or 0 when nothing is new.
+    fn clipboard_take(mut out: [u8]) -> u64 = "quick_x11_clipboard_take"
 }
 
 /// Results kept per query. Beyond this the list is noise; the panel shows nine.
@@ -39,6 +48,12 @@ enum Msg {
     Complete
     /// Open the folder containing the selected result.
     Reveal
+    /// Copy the selected result to the clipboard.
+    Copy
+    /// Move the selected file or folder to the trash.
+    Trash
+    /// The clipboard poll timer fired.
+    PollClip
     Activate
     Dismiss
     /// The periodic timer fired: the home directory may have changed.
@@ -97,6 +112,16 @@ struct State {
     /// How many items at the front of `items` came from the application scan,
     /// so apps can be replaced without re-walking 64k paths.
     app_count: u64 = 0u64
+    /// What you have copied, newest first. Memory only; see `quick.clipboard`.
+    clips: quick.clipboard.History = quick.clipboard.History.new()
+    /// How many items at the END of `items` are clipboard entries, so they can
+    /// be replaced by popping exactly that many rather than rebuilding a
+    /// 300k-entry catalog on every copy.
+    clip_count: u64 = 0u64
+    /// Set by `update`, acted on by the daemon loop, which owns X11.
+    copy_text: str = ""
+    trash: bool = false
+    poll_clip: bool = false
 }
 
 /// Updates the window height for the current rows, growing but never shrinking
@@ -152,6 +177,19 @@ priv fn row_of(it: quick.catalog.Item) -> quick.panel.Row {
         subtitle: if it.subtitle.is_empty() { it.action.clone() } else { it.subtitle.clone() }
         kind: it.kind
     }
+}
+
+/// Whether a guarded item may be offered for `q`.
+///
+/// Three characters minimum, and the query must start a WORD of the item's
+/// name or of its keywords. So "power" and "off" reach Power Off; "po" and
+/// "p" do not, and neither does a stray subsequence match.
+priv fn guard_ok(q: str, it: quick.catalog.Item) -> bool {
+    if !it.guarded { return true }
+    if q.len() < 3u64 { return false }
+    if it.name.starts_with(q) { return true }
+    if quick.rank.word_prefix(it.name, q) { return true }
+    quick.rank.word_prefix(it.extra, q)
 }
 
 priv fn kind_listed(seen: [quick.catalog.Kind], k: quick.catalog.Kind) -> bool {
@@ -325,10 +363,12 @@ fn refresh(mut s: State) {
     //
     // Without this the headers interleave — SETTINGS, FOLDERS, FILES, SETTINGS
     // again — which reads as noise even though the ranking underneath is right.
+    let lowered = std.text.ascii_lower_str(q)
     let ordered: Vec<u64> = []
     let i: u64 = 0u64
     while i < scored.len() {
-        ordered.push(scored[i].index)
+        let ix = scored[i].index
+        if ix < s.items.len() && guard_ok(lowered, s.items[ix]) { ordered.push(ix) }
         i += 1u64
     }
     push_grouped(mut s, ordered.view_of(), MAX_PER_KIND)
@@ -358,7 +398,23 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     // on every open because that costs milliseconds; the home walk takes
     // seconds, so it runs on a timer and only while the panel is hidden.
     sh.every("restat", std.time.seconds(300i64), .Restat)
+    // X11 has no clipboard-change notification without XFIXES, whose headers
+    // are not installed here, so the owner is polled instead. Two seconds is
+    // below the interval at which anyone notices a clip missing from history
+    // and cheap: one round trip that usually returns nothing new.
+    sh.every("clip", std.time.seconds(2i64), .PollClip)
 }
+
+/// The Ctrl key, as this platform actually reports it.
+///
+/// `pkg/ui` carries one PORTABLE primary modifier: `shell_linux.c` sets
+/// `MOD_PRIMARY` from `XKB_MOD_NAME_CTRL`, and `mac_mods` decodes bit 0 into
+/// `cmd`. So on Linux a Ctrl chord arrives as `Mods { cmd: true }` and a
+/// binding written as `Mods { ctrl: true }` silently never fires — which is
+/// exactly what happened to Ctrl+Enter, documented as working for days while
+/// doing nothing. `ctrl` is the *other* Control key convention and is not what
+/// Ctrl maps to here.
+priv const PRIMARY: ui.Mods = ui.Mods { cmd: true }
 
 fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     quick.panel.render(
@@ -373,14 +429,18 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Down, ui.Mods {}, .Next)
     v.key(ui.KeyIn.Up, ui.Mods {}, .Prev)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
-    // Emacs-style navigation, so the hands never leave the home row. Ctrl
-    // lowercases the scalar before it reaches here.
-    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Next)
-    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Prev)
+    // NO Char-based chords here. The query field is a focused text input and
+    // consumes every Char key before a window-scope binding sees it: Ctrl+N
+    // was bound for a while and verified dead — the selection did not move
+    // while plain Down did. Only non-Char keys are reachable.
     v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageNext)
     v.key(ui.KeyIn.PageUp, ui.Mods {}, .PagePrev)
     v.key(ui.KeyIn.Tab, ui.Mods {}, .Complete)
-    v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, .Reveal)
+    v.key(ui.KeyIn.Enter, PRIMARY, .Reveal)
+    // Ctrl+Insert is the X11 copy chord that predates Ctrl+C, and crucially
+    // it is not a Char key, so it actually reaches us.
+    v.key(ui.KeyIn.Insert, PRIMARY, .Copy)
+    v.key(ui.KeyIn.Delete, ui.Mods { shift: true }, .Trash)
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -435,6 +495,25 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Reveal => {
             if s.selected < s.rows.len() { s.reveal = true }
         }
+        .Copy => {
+            if s.selected < s.rows.len() {
+                let k = s.rows[s.selected].kind
+                if k is .Calc {
+                    // The Item never carries the answer — the calculator row is
+                    // synthetic — so the title IS the formatted result.
+                    s.copy_text = s.rows[s.selected].title.clone()
+                } else {
+                    let ix = s.picks[s.selected]
+                    if ix != SYNTHETIC && ix < s.items.len() {
+                        s.copy_text = quick.exec.clipboard_text(s.items[ix])
+                    }
+                }
+            }
+        }
+        .Trash => {
+            if s.selected < s.rows.len() { s.trash = true }
+        }
+        .PollClip => s.poll_clip = true
         .Activate => {
             if s.rows.len() > 0u64 { s.launch = true }
         }
@@ -490,6 +569,15 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
 /// without touching the 64k paths behind them.
 fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.items = quick.apps.scan()
+    // Lock, suspend, log out, restart, power off. They ride along with the
+    // applications so `rescan_apps` replaces them too, and every one is
+    // `guarded` so a loose match cannot reach them.
+    let sys = quick.apps.system_items()
+    let si: u64 = 0u64
+    while si < sys.len() {
+        s.items.push(sys[si].clone())
+        si += 1u64
+    }
     s.app_count = s.items.len()
     // ponytail: the home walk runs synchronously, so a very large home stalls
     // the daemon. It runs at login and then only while the panel is hidden, so
@@ -512,6 +600,14 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
 fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     let fresh = quick.apps.scan()
     if fresh.len() == 0u64 { return }
+    // Session actions are part of the application block; rebuilding without
+    // them would quietly drop them on the first panel open.
+    let sys = quick.apps.system_items()
+    let si: u64 = 0u64
+    while si < sys.len() {
+        fresh.push(sys[si].clone())
+        si += 1u64
+    }
     let tail: Vec<quick.catalog.Item> = []
     let i = s.app_count
     while i < s.items.len() {
@@ -527,6 +623,78 @@ fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+/// Replaces the clipboard entries at the end of the catalog.
+///
+/// Clips live at the END and are removed by popping exactly `clip_count`,
+/// because rebuilding a 300k-entry catalog on every copy would make copying
+/// cost more than searching.
+fn refresh_clips(mut s: State) {
+    try {
+        let k: u64 = 0u64
+        while k < s.clip_count {
+            let _ = s.items.pop()?
+            k += 1u64
+        }
+    } catch { NotFound { .. } => () }
+    s.clip_count = 0u64
+
+    let fresh = s.clips.items()
+    let i: u64 = 0u64
+    while i < fresh.len() {
+        s.items.push(fresh[i].clone())
+        s.clip_count += 1u64
+        i += 1u64
+    }
+}
+
+/// Puts the selected result on the clipboard.
+///
+/// The daemon holds the X11 selection itself rather than shelling out to
+/// xclip: on X11 a copy is not a call but a commitment, since every paste is
+/// a round trip to whoever owns the selection.
+fn do_copy(mut s: State) needs { quick.X11, std.sys.Stdio } {
+    let text = s.copy_text.clone()
+    s.copy_text = ""
+    if text.is_empty() { return }
+    let bytes = std.bytes.of_str(text)
+    if quick.X11.clipboard_set(bytes.view_of()) != 1u64 {
+        std.sys.Stdio.eprintln("quick: could not take the clipboard selection")
+    }
+}
+
+/// Moves the selected file or folder to the trash.
+///
+/// Only files and folders: there is no sense in which an application entry or
+/// a settings pane can be trashed, and silently doing nothing is better than
+/// guessing.
+fn do_trash(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if s.selected >= s.rows.len() { return }
+    let kind = s.rows[s.selected].kind
+    if !(kind is .File) && !(kind is .Folder) { return }
+    let ix = s.picks[s.selected]
+    if ix == SYNTHETIC || ix >= s.items.len() { return }
+    let path = s.items[ix].action.clone()
+    let why = try { quick.exec.run_argv(quick.exec.trash_argv(path.clone()).view_of(), "")? } catch {
+        std.sys.IoError { .. } => "could not run gio"
+    }
+    if !why.is_empty() { std.sys.Stdio.eprintln("quick: could not trash ${path}: ${why}") }
+}
+
+/// Collects whatever another application has copied since the last poll.
+fn poll_clipboard(mut s: State) needs { quick.X11, std.sys.Clock } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = quick.X11.clipboard_take(mut buf)
+    if n > 0u64 {
+        let text = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+        if !text.is_empty() {
+            s.clips.push(text, std.time.wall_ns())
+            refresh_clips(mut s)
+        }
+    }
+    // Ask again so the next poll has an answer waiting.
+    let _ = quick.X11.clipboard_request()
+}
+
 /// Opens the folder containing the selected result, the way Cmd+Enter does in
 /// Spotlight. Only a file or folder has a container; everything else is a no-op
 /// rather than a surprise.
@@ -536,8 +704,20 @@ fn reveal(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     if !(kind is .File) && !(kind is .Folder) { return }
     let ix = s.picks[s.selected]
     if ix == SYNTHETIC || ix >= s.items.len() { return }
-    let parent = std.path.parent(s.items[ix].action) ?? ""
-    if parent.is_empty() { return }
+    let path = s.items[ix].action.clone()
+    // FileManager1.ShowItems SELECTS the file in the manager rather than just
+    // opening the folder it sits in, which is what Ctrl+Enter should do.
+    let why = try { quick.exec.run_argv(quick.exec.reveal_argv(path.clone()).view_of(), "")? } catch {
+        std.sys.IoError { .. } => "could not call the file manager"
+    }
+    if why.is_empty() { return }
+    // Not every desktop implements FileManager1, so fall back to opening the
+    // containing folder rather than doing nothing.
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() {
+        std.sys.Stdio.eprintln("quick: could not reveal ${path}: ${why}")
+        return
+    }
     let folder = quick.catalog.Item.new(.Folder, "parent", "", parent.clone(), "")
     try { quick.exec.launch(folder)? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not open ${parent}")
@@ -627,6 +807,28 @@ fn run_daemon() -> u8
                 build_index(mut state)
                 apply_boosts(mut state.items, state.frec, std.time.wall_ns())
             }
+        }
+
+        // Answer pastes every turn. A requestor that we do not answer simply
+        // hangs, so this cannot be deferred to a timer.
+        let _ = quick.X11.clipboard_pump()
+
+        if !state.copy_text.is_empty() {
+            do_copy(mut state)
+            state.visible = false
+        }
+
+        if state.trash {
+            state.trash = false
+            do_trash(state)
+            state.visible = false
+            state.query = ""
+            refresh(mut state)
+        }
+
+        if state.poll_clip {
+            state.poll_clip = false
+            poll_clipboard(mut state)
         }
 
         if state.reveal {
@@ -1093,4 +1295,95 @@ test "the panel does not resize while a query is being typed" {
     s.query = ""
     refresh(mut s)
     assert s.panel_h < settled
+}
+
+test "a destructive session action needs a deliberate query" {
+    // "po" + Enter must never power the machine off. The guard is the only
+    // thing between a fuzzy match and losing your work.
+    let s = State {}
+    let sys = quick.apps.system_items()
+    let i: u64 = 0u64
+    while i < sys.len() {
+        s.items.push(sys[i].clone())
+        i += 1u64
+    }
+    s.items.push(quick.catalog.Item.new(.App, "Postman", "", "postman", ""))
+
+    s.query = "po"
+    refresh(mut s)
+    let j: u64 = 0u64
+    while j < s.rows.len() {
+        assert s.rows[j].title != "Power Off"
+        j += 1u64
+    }
+
+    // Spelled out, it is reachable.
+    s.query = "power"
+    refresh(mut s)
+    let found = false
+    let k: u64 = 0u64
+    while k < s.rows.len() {
+        if s.rows[k].title == "Power Off" { found = true }
+        k += 1u64
+    }
+    assert found
+}
+
+test "the guard only applies to guarded items" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Postman", "", "postman", ""))
+    s.query = "po"
+    refresh(mut s)
+    assert s.rows.len() > 0u64 && s.rows[0].title == "Postman"
+}
+
+test "copying a result picks the right text for its kind" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
+    s.rows.push(row_of(s.items[0]))
+    s.picks.push(0u64)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Copy, mut cmds)
+    assert s.copy_text == "/home/x/notes.md"
+
+    // A calculator row is synthetic, so its title IS the answer.
+    let t = State { query: "2+2" }
+    refresh(mut t)
+    assert t.rows[0].kind is .Calc
+    t.selected = 0u64
+    update(mut t, .Copy, mut cmds)
+    assert t.copy_text == "4"
+}
+
+test "clipboard entries join the catalog and leave again" {
+    let s = State {}
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    let fixed = s.items.len()
+    s.clips.push("ssh user@host", 1i64)
+    s.clips.push("another clip", 2i64)
+    refresh_clips(mut s)
+    assert s.items.len() == fixed + 2u64
+    assert s.clip_count == 2u64
+
+    // Replacing them pops exactly the old ones rather than rebuilding.
+    s.clips.push("third", 3i64)
+    refresh_clips(mut s)
+    assert s.items.len() == fixed + 3u64
+    assert s.clip_count == 3u64
+    assert s.items[fixed].kind is .Clip
+}
+
+test "a clip is searchable by its content" {
+    let s = State {}
+    s.clips.push("ssh user@host -p 2222", 1i64)
+    refresh_clips(mut s)
+    s.query = "user@host"
+    refresh(mut s)
+    let found = false
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if s.rows[i].kind is .Clip { found = true }
+        i += 1u64
+    }
+    assert found
 }
