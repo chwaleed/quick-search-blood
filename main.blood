@@ -387,7 +387,11 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         // Showing is decided by the daemon loop, which owns the watcher; all
         // this does is put the caret back in the field.
-        .Woke => cmds.focus(ui.key("panel").child("q"))
+        // The path must mirror panel.render's tree exactly. Wrapping the body
+        // in a "root" container to get the rounded corners made this stale, so
+        // the caret never landed in the field and the panel had to be clicked
+        // before it would accept a keystroke.
+        .Woke => cmds.focus(quick.panel.field_id())
         .Query { text } => {
             s.query = move text
             refresh(mut s)

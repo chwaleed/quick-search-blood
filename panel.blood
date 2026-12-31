@@ -6,6 +6,11 @@
 /// can be rendered headlessly in a test.
 namespace quick.panel
 
+/// Every run of text in the panel uses this face, so the query, the section
+/// labels, the titles and the subtitles are one family at different sizes
+/// rather than whatever each call site happened to ask for.
+priv const FACE: u8 = 0u8
+
 pub const WIDTH: f32 = 720.0
 pub const FIELD_H: f32 = 64.0
 pub const ROW_H: f32 = 44.0
@@ -136,6 +141,19 @@ pub fn elide(s: str, cap: u64) -> str {
     "…${s[at..s.len()]}"
 }
 
+/// Node keys, shared by `render` and `field_id` so the two cannot drift.
+/// They did: wrapping the body in a root container left the daemon focusing a
+/// path that no longer existed, and the field silently stopped taking the
+/// caret until it was clicked.
+priv const K_ROOT: str = "root"
+priv const K_PANEL: str = "panel"
+priv const K_FIELD: str = "q"
+
+/// The query field's id, by exactly the path `render` builds.
+pub fn field_id() -> ui.Id {
+    ui.key(K_ROOT).child(K_PANEL).child(K_FIELD)
+}
+
 priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 /// Draws the whole panel. `rows` is already ranked; `selected` indexes it.
@@ -162,7 +180,7 @@ pub fn render<Msg>(
     })
     let field_style = v.style(ui.Style {
         color: .Some(ink(0xF2F2F7))
-        font: ui.Font.sized(28.0, 0u8)
+        font: ui.Font.sized(28.0, FACE)
         pad: ui.Insets.xy(20.0, 0.0)
         // Explicitly transparent. The field otherwise paints its own opaque,
         // square-cornered backdrop across the top of the panel, which covered
@@ -170,22 +188,29 @@ pub fn render<Msg>(
         // #27272A while the panel body was #1C1C1E.
         bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.0))
     })
+    // Same horizontal padding as a row, so a section label sits on the exact
+    // left edge as the titles under it. They were 8pt apart — the header
+    // carried 20pt where the row carries 12pt, both inside the list's 8pt
+    // gutter — and measured on screen as ink at x+29 against x+21.
     let header_style = v.style(ui.Style {
-        color: .Some(ink(0x8E8E93))            // 5.22:1 on the panel
-        font: ui.Font.sized(11.0, 0u8)
-        pad: ui.Insets.xy(20.0, 4.0)
+        // Same ink as a row subtitle: a section label and the descriptions
+        // under it are both secondary text, and two different greys a few
+        // pixels apart just read as an accident.
+        color: .Some(ink(0x98989D))            // 5.93:1 on the panel
+        font: ui.Font.sized(12.0, FACE)
+        pad: ui.Insets.xy(12.0, 4.0)
     })
     let title_style = v.style(ui.Style {
         color: .Some(ink(0xF2F2F7))            // 15.25:1
-        font: ui.Font.sized(15.0, 0u8)
+        font: ui.Font.sized(15.0, FACE)
     })
     let title_sel = v.style(ui.Style {
         color: .Some(ink(0xFFFFFF))            // 6.07:1 on the selection fill
-        font: ui.Font.sized(15.0, 0u8)
+        font: ui.Font.sized(15.0, FACE)
     })
     let sub_style = v.style(ui.Style {
         color: .Some(ink(0x98989D))            // 5.93:1
-        font: ui.Font.sized(13.0, 0u8)
+        font: ui.Font.sized(13.0, FACE)
     })
     // Secondary text on a coloured surface is tinted from that surface's
     // foreground, never grey. #8A8A8A on #0A84FF measured 1.06:1 — the
@@ -193,7 +218,7 @@ pub fn render<Msg>(
     // "hard to read, especially the selected one" meant.
     let sub_sel = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xFFFFFF, 0.85))   // 4.83:1
-        font: ui.Font.sized(13.0, 0u8)
+        font: ui.Font.sized(13.0, FACE)
     })
     let row_style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
     // #0A84FF is so light that even pure white on it reaches only 3.65:1, so
@@ -209,9 +234,9 @@ pub fn render<Msg>(
     // container full-bleed and ignores its radius — verified by rendering at
     // radius 40 and measuring an identical square corner — so the root stays
     // transparent and the panel body is a normal node one level down.
-    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-    v.col("panel", ui.Box { w: .Fill, h: .Fill, style: shell }) { mut v =>
-        v.field("q", "Search", query, ui.FieldSpec {
+    v.col(K_ROOT, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.col(K_PANEL, ui.Box { w: .Fill, h: .Fill, style: shell }) { mut v =>
+        v.field(K_FIELD, "Search", query, ui.FieldSpec {
             w: .Fill
             h: ui.Sizing.Fixed { pt: FIELD_H }
             style: field_style
