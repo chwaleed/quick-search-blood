@@ -16,8 +16,8 @@ jobs:
       - uses: actions/checkout@v4
 
       # pkg/ui compiles C that uses `#embed`, a C23 directive Clang 18 does
-      # not implement, so 19 is a hard floor rather than a preference.
-      # Clang 19 is a hard floor, plus the headers the native code needs:
+      # not implement, so 19 is a hard floor. Plus the headers the native code
+      # needs:
       # x11_panel.c includes <xcb/xcb.h> and <xcb/xcbext.h>, and pkg/ui probes
       # for the rest with __has_include, enabling each feature only when its
       # headers are present.
