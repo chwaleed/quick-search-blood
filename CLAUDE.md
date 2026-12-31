@@ -1,7 +1,12 @@
 # quick — a Spotlight-style launcher in Blood
 
-Ctrl+Space opens a borderless search panel. Searches apps, files, a calculator,
-and shell commands. GNOME 46 on X11.
+Ctrl+Space opens a borderless search panel. Searches apps, GNOME settings
+panes, files and folders, and evaluates a calculator. GNOME 46 on X11.
+
+There is NO shell-command search: `catalog.Kind.Command` is constructed only
+in tests, and `$PATH` is read solely to validate `TryExec`. Likewise
+`apps.system_items` (lock/log out/suspend) has no caller outside its own test.
+See docs/launcher-feature-matrix.md.
 
 ## Toolchain paths
 

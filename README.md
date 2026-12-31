@@ -9,9 +9,9 @@ the top of the screen. Type. Results rank live, grouped by category.
 
 ![The quick panel, searching "blue"](docs/media/panel.png)
 
-It searches installed **applications**, **GNOME settings panes**, **files and
-folders**, **`$PATH` commands**, evaluates **arithmetic and unit conversions**
-inline, and falls back to a **web search**. It learns what you pick.
+It searches installed **applications**, **GNOME settings panes**, and **files
+and folders**, evaluates **arithmetic and unit conversions** inline, and falls
+back to a **web search**. It learns what you pick.
 
 [![CI](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -213,6 +213,14 @@ numbers are measured rather than asserted.
 The architecture and the behaviour each module owes are in
 [`docs/specs/2026-12-31-quick-search-design.md`](docs/specs/2026-12-31-quick-search-design.md).
 
+## How it compares
+
+[`docs/launcher-feature-matrix.md`](docs/launcher-feature-matrix.md) sets quick
+beside **Vicinae**, **Ulauncher** and **Albert**, feature by feature. A tick in
+the quick column means reachable at runtime today — code that exists but has no
+caller is marked absent, because to a user it is. It is a map of where this
+project stands, including the places it is plainly behind.
+
 ## Status and limitations
 
 Working, and used daily on the machine it was built on. 153 tests pass, and
@@ -221,6 +229,10 @@ install steps above are verified, not just written down.
 
 Knowingly unfinished:
 
+- **No `$PATH` command search.** `Kind.Command` has a weight, a section label
+  and a launch plan, but nothing constructs one — it exists only in tests.
+- **No session actions** (lock, log out, suspend). `apps.system_items` builds
+  five verified `gdbus` items and is called only by its own test.
 - No icons yet for applications or settings panes.
 - Matched characters are not highlighted.
 - No "no results" row, and no inline error when a launch fails.
