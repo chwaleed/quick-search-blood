@@ -13,95 +13,34 @@ few letters, press <kbd>Enter</kbd>. That's it.
 
 ---
 
-## What you can do with it
+## Features
 
-Everything below is reached the same way: <kbd>Ctrl</kbd>+<kbd>Space</kbd>, then
-type. There are no modes to switch between and no prefixes to memorise — all of
-it is one search box.
+Everything is reached the same way: <kbd>Ctrl</kbd>+<kbd>Space</kbd>, then type.
+No modes, no prefixes — one search box for all of it.
 
-### Open an application
-
-Type any part of the name. `fire` finds Firefox, `vsc` finds Visual Studio Code
-(initials work), `wifi` finds the Wi-Fi settings even though it's spelled
-"Wi-Fi". Searching also covers an app's keywords, so `browser` finds your
-browser and `spreadsheet` finds LibreOffice Calc.
-
-### Change a system setting
-
-All of GNOME Settings is searchable directly — `wifi`, `bluetooth`, `display`,
-`sound`, `printers`, `mouse`, `power`. It jumps straight to that page instead of
-making you open Settings and hunt for it.
-
-### Find a file or folder
-
-Your home folder is indexed, so type a filename and open it. Folders are
-findable too, not just files.
-
-**New files show up immediately.** Copy, download or save something and it's
-searchable at once — no waiting, no manual refresh. Deleted files disappear from
-results just as fast.
-
-Downloads, Documents and Pictures rank above everything else, since that's where
-things usually are. Hidden folders, `node_modules`, `venv`, `build` and similar
-are skipped so your results aren't full of noise.
-
-### Do quick maths and conversions
-
-Type `2+2`, `(17*3)/4`, `2^10`, `sqrt(144)`. The answer appears at the top,
-ready to copy with <kbd>Ctrl</kbd>+<kbd>Insert</kbd>.
-
-Unit conversions work too, using short unit names:
-
-| Type | Example | Answer |
+| Feature | Type this | What you get |
 |---|---|---|
-| Length | `10 km to mi` | `6.213712 mi` |
-| Temperature | `72f to c` | `22.222222 C` |
-| Data | `5gb to mb` | `5,000 MB` |
-| Time | `90 min to h` | `1.5 h` |
+| **Open an app** | `fire` · `vsc` · `browser` | Launches it. Partial names, initials (`vsc` → Visual Studio Code) and keywords all match. |
+| **Open a settings page** | `wifi` · `bluetooth` · `display` · `sound` · `printers` | Jumps straight to that GNOME Settings page. |
+| **Find a file** | `notes.md` · `report` | Opens it. New files are searchable the moment they appear. |
+| **Find a folder** | `Downloads` · `projects` | Opens it in your file manager. |
+| **Calculate** | `2+2` · `(17*3)/4` · `2^10` · `sqrt(144)` | Answer pinned at the top. |
+| **Convert units** | `10 km to mi` · `72f to c` · `5gb to mb` · `90 min to h` | `6.213712 mi` · `22.222222 C` · `5,000 MB` · `1.5 h` |
+| **Reuse a copied item** | any part of its text | Puts it back on your clipboard. Last 64 items. |
+| **Session actions** | `lock` · `suspend` · `log out` · `restart` · `power off` | Does it. Needs 3+ letters, so `po` can't power off your machine. |
+| **Search the web** | anything | Always the last row, as a fallback. |
+| **Reopen what you use** | *(nothing — just open it)* | An empty box offers the 6 things you launch most. |
 
-Units are abbreviations — `mi`, `km`, `ft`, `in`, `kg`, `mb`, `gb`, `min`, `h` —
-so `10 km to miles` does not work but `10 km to mi` does. Mass and a few more
-lengths are covered too. `in` works as both a unit and a separator, so
-`5 in to cm` and `1 km in m` both do what they look like.
+### Notes on a few of them
 
-Typing a plain number like `2` deliberately does *nothing* — otherwise a bare
-number would push an answer above the app you were reaching for.
+| | |
+|---|---|
+| **Units are abbreviations** | `mi`, `km`, `ft`, `in`, `kg`, `mb`, `gb`, `min`, `h`. So `10 km to mi` works, `10 km to miles` does not. |
+| **A bare number does nothing** | Typing `2` shows no answer on purpose, so it can't push your apps down. |
+| **Clipboard history is memory-only** | Never written to disk, gone when the launcher stops. It won't save your passwords to a file. |
+| **Skipped from file results** | Hidden folders, `node_modules`, `venv`, `build`, `dist`, `target`, `vendor`, `__pycache__`, `snap`. |
+| **It learns** | Things you open often win ties. Pick Chromium for `ch` once and `ch` means Chromium after that. Stored in `~/.local/share/quick/frecency.tsv` — delete it to reset. |
 
-### Reuse something you copied
-
-Your last 64 clipboard entries are searchable by their contents. Copied an SSH
-command an hour ago? Type part of it and press <kbd>Enter</kbd> to put it back
-on the clipboard.
-
-Clipboard history is kept **in memory only** — never written to disk, and gone
-when the daemon stops. A launcher quietly saving every password you copy into a
-file would be a bad trade.
-
-### Lock, suspend, log out, restart, power off
-
-Type the action: `lock`, `suspend`, `log out`, `restart`, `power off`.
-
-These need at least three letters and must match the start of a word, so `po` +
-<kbd>Enter</kbd> can never shut your machine down by accident.
-
-### Search the web
-
-If nothing local fits, the last row is always a web search for what you typed.
-
-### It learns what you use
-
-Things you open often start winning ties, so the app you actually want rises to
-the top over time. Open the panel with an empty box and it offers the six things
-you launch most — <kbd>Ctrl</kbd>+<kbd>Space</kbd>, <kbd>Enter</kbd> reopens
-your last thing.
-
-It also learns corrections: if you type `ch` and pick Chromium once, `ch` means
-Chromium from then on.
-
-This lives in `~/.local/share/quick/frecency.tsv`. Delete that file to make it
-forget everything.
-
----
 
 ## Install
 
@@ -200,29 +139,29 @@ name that matched what you typed is shown in bold.
 
 ## Personalize it
 
-### The top-bar button
+### Top-bar button
 
-After logging back in, a magnifier appears in the top bar. Click it for:
+Click the magnifier in the top bar:
 
 | Menu item | What it does |
 |---|---|
 | **Open** | Opens the panel, same as the shortcut |
-| **Start at login** | Turn automatic startup on or off |
-| **Change shortcut…** | Pick a different key combination |
-| **Quit** / **Start** | Stop or start the launcher |
+| **Start at login** | Turns automatic startup on or off |
+| **Change shortcut…** | Press the keys you want. <kbd>Backspace</kbd> clears, <kbd>Esc</kbd> cancels |
+| **Quit** / **Start** | Stops or starts the launcher |
 
-### Changing the shortcut
+The shortcut is the same one GNOME Settings shows under **Keyboard → View and
+Customize Shortcuts → Custom Shortcuts**, so you can change it in either place.
 
-Click the top-bar button → **Change shortcut…** → press the keys you want.
-<kbd>Backspace</kbd> clears it, <kbd>Esc</kbd> cancels.
+### Settings files
 
-This is the same shortcut GNOME Settings shows under **Keyboard → View and
-Customize Shortcuts → Custom Shortcuts**, so you can change it there instead and
-both will agree.
+| What | Where | How |
+|---|---|---|
+| Extra folders to search | `~/.config/quick/roots` | One folder path per line, then restart |
+| Search history | `~/.local/share/quick/frecency.tsv` | Delete the file to reset what it has learned |
+| Clipboard history | *(memory only)* | Cleared when the launcher stops |
 
-### Searching folders outside your home directory
-
-Create `~/.config/quick/roots` and list one folder per line:
+Example `~/.config/quick/roots`:
 
 ```
 /mnt/work
@@ -230,93 +169,65 @@ Create `~/.config/quick/roots` and list one folder per line:
 /media/backup/notes
 ```
 
-Restart the launcher to pick them up:
+### Commands
 
-```sh
-systemctl --user restart quick.service
-```
-
-These are indexed and kept live exactly like your home folder.
-
-### Stopping and starting it
-
-```sh
-systemctl --user stop quick.service        # stop until next login
-systemctl --user start quick.service       # start again
-systemctl --user disable quick.service     # don't start at login
-systemctl --user enable quick.service      # do start at login
-```
+| Command | What it does |
+|---|---|
+| `quick install` | Binds the shortcut, starts it, enables login start, adds the top-bar button |
+| `quick uninstall` | Removes all of the above |
+| `quick toggle` | Opens or closes the panel (what the shortcut runs) |
+| `quick daemon` | Runs it in the foreground — useful for seeing the log |
+| `systemctl --user start quick.service` | Start it |
+| `systemctl --user stop quick.service` | Stop it until next login |
+| `systemctl --user enable quick.service` | Start automatically at login |
+| `systemctl --user disable quick.service` | Don't start at login |
+| `systemctl --user restart quick.service` | Restart, e.g. after editing `roots` |
 
 If it ever crashes it restarts itself within about a second, so the shortcut
 keeps working.
 
----
+### Options
+
+| Variable | Values | What it does |
+|---|---|---|
+| `QUICK_LOG` | `error` `warn` `info` `debug` `trace` | How much it logs. Default `info`; `debug` adds timings |
+| `QUICK_RENDERER` | `auto` `cpu` `gpu` | Default `auto` renders on the CPU. `gpu` uses your graphics card |
+| `QUICK_NO_ROUND` | `1` | Square corners instead of rounded |
 
 ## Troubleshooting
 
-**Nothing happens when I press Ctrl+Space.**
+| Problem | Fix |
+|---|---|
+| **Ctrl+Space does nothing** | `systemctl --user status quick.service` — if it's not running, `systemctl --user start quick.service`. If the shortcut itself is taken, set another one from the top-bar button |
+| **No top-bar button** | GNOME only loads panel items at startup. Log out and back in, or <kbd>Alt</kbd>+<kbd>F2</kbd> → `r` → <kbd>Enter</kbd> |
+| **A new file isn't showing** | Hidden files and `node_modules`, `venv`, `build`, `dist`, `target` are skipped on purpose. Anything else should appear at once |
+| **It's using my discrete GPU** | It renders on the CPU by default. If you changed that, unset `QUICK_RENDERER` |
+| **Something else** | `journalctl --user -u quick.service -b` |
 
-Check that it's running:
-
-```sh
-systemctl --user status quick.service
-```
-
-If it isn't, start it with `systemctl --user start quick.service`. If the
-shortcut itself is the problem, something else may have claimed it — set a
-different one through the top-bar button.
-
-**I don't see the top-bar button.**
-
-GNOME only picks up new panel items when it starts. Log out and back in, or
-press <kbd>Alt</kbd>+<kbd>F2</kbd>, type `r`, <kbd>Enter</kbd>.
-
-**A file I just made doesn't come up.**
-
-Hidden files (starting with `.`) and folders like `node_modules`, `venv`,
-`build`, `dist` and `target` are skipped on purpose. Anything else should appear
-immediately — if it doesn't, check the log.
-
-**Something else is wrong.**
-
-```sh
-journalctl --user -u quick.service -b           # what it's been doing
-journalctl --user -u quick.service -b | grep WARN
-```
-
-For more detail, stop the service and run it by hand:
+For more detail, run it yourself with logging on:
 
 ```sh
 systemctl --user stop quick.service
 QUICK_LOG=debug ./quick daemon
 ```
 
-Every line is timestamped from startup, and `debug` shows how long each search
-and each panel open took.
+Every line is stamped with the time since startup, and `debug` shows how long
+each search and each panel open took.
 
-**It's using my discrete graphics card / I have no GPU.**
-
-By default it renders on the **CPU**, which measures exactly as fast here for a
-panel of text and works on machines with no usable GPU driver. To use hardware
-instead, set `QUICK_RENDERER=gpu`.
-
----
 
 ## Known limitations
 
-Honest list, not a roadmap:
+Honest list, not a roadmap.
 
-- **X11 only.** Wayland needs a different approach to global shortcuts and
-  window placement.
-- **No icons** next to applications or settings panes yet — results are text.
-- **No `$PATH` command search.** You can't type `htop` to run a terminal program
-  that has no desktop entry.
-- **No "no results" message** — an empty list just looks empty.
-- **If launching fails, nothing is shown** in the panel; the reason goes to the
-  log instead.
-- **Rounded corners are hard-edged**, not smoothly antialiased. X11 gives us a
-  1-bit window shape to cut them with, and there's no alpha to soften it.
-- Placement assumes **one monitor** at standard scaling.
+| Limitation | Detail |
+|---|---|
+| **X11 only** | Wayland needs a different approach to global shortcuts and window placement |
+| **No icons** | Applications and settings panes show as text, no icon |
+| **No `$PATH` commands** | You can't type `htop` to run a terminal program with no desktop entry |
+| **No "no results" message** | An empty list just looks empty |
+| **Launch failures are silent** | Nothing shown in the panel; the reason goes to the log |
+| **Corners are hard-edged** | X11 gives a 1-bit window shape to cut them with, and there's no alpha to soften it |
+| **One monitor assumed** | Placement assumes a single display at standard scaling |
 
 ## Comparison with other launchers
 
