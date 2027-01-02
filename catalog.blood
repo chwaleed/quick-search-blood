@@ -70,6 +70,14 @@ pub struct Item {
     pub mask: u64
     /// Launch under a terminal emulator.
     pub terminal: bool = false
+    /// Directory to start in. Empty means `$HOME`, which is where a thing
+    /// launched from the desktop starts and so where one launched from here
+    /// should start too.
+    ///
+    /// Set for the terminal rows: "open a terminal in this folder" and "run
+    /// this command in this folder" are the same launch with a different
+    /// working directory, so this is the only field that distinguishes them.
+    pub cwd: str = ""
     /// Only offer this item on a deliberate query.
     ///
     /// "Power Off" and "Restart" sit one Enter away from losing your work. A

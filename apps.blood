@@ -568,7 +568,7 @@ test "the session actions carry the exact argv that was verified live" {
     while i < items.len() {
         assert items[i].kind is .Setting
         assert !items[i].terminal
-        assert quick.exec.plan(items[i], "xterm")[0] == "gdbus"
+        assert quick.exec.plan(items[i], "xterm", "/bin/bash")[0] == "gdbus"
         i += 1u64
     }
 }

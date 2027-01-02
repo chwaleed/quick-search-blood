@@ -57,10 +57,10 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Live filesystem watching | ✓ | n/a | *partial* (opt-in `QFileSystemWatcher`) | – | quick re-walks in full every 300 s, synchronously, only while hidden. |
 | File content search / preview | *partial* (preview, category filters) | – | – | – | |
 | Full-path matching (not just basename) | ✓ | n/a | ✓ (option) | – | quick matches basename only; the path is substituted at render time. |
-| Path browser (`~`, `/`, Tab-complete) | – | ✓ | ✓ | – | Reaches un-indexed files. quick has no typed-path mode. |
+| Path browser (`~`, `/`, Tab-complete) | – | ✓ | ✓ | *partial* | A query starting `/` or `~/` matches full paths by component, over the index. No Tab-completion, and it reaches only indexed paths — not arbitrary un-indexed ones. |
 | Files outside `$HOME` | ✓ (configurable roots) | ✓ (typed path) | ✓ (configurable roots) | ✓ | One absolute path per line in `~/.config/quick/roots`, walked with the same exclusions and the REMAINING item budget, so ten roots cannot multiply the memory ceiling. A missing root is skipped silently. |
 | Hidden / dotfiles | ✓ (option) | ✓ (on dot prefix) | ✓ (option) | – | Every dotted name is skipped, file or dir. |
-| `$PATH` binaries / run arbitrary command | *partial* (script commands, dmenu) | ✓ (`#!` shortcuts) | ✓ (`>` trigger) | – | **`catalog.Kind.Command` has a weight, a section label and an exec plan, but nothing constructs one.** CLAUDE.md's "shell commands" claim is false. |
+| `$PATH` binaries / run arbitrary command | *partial* (script commands, dmenu) | ✓ (`#!` shortcuts) | ✓ (`>` trigger) | *partial* | `> cmd` runs any command line in a terminal, with `dir > cmd` choosing where. `$PATH` is still not *browsed*, so a bare `htop` does not autocomplete — you type `> htop`. |
 | Web-search fallback row | ✓ (quicklinks) | ✓ (`is_default_search`) | ✓ (11 engines, fallback flags) | *partial* | quick always appends one Google row; not configurable, no bang syntax. |
 | Browser bookmarks / history | ✓ | – (21 extensions) | ✓ (Chromium + Firefox) | – | |
 | Browser tabs | ✓ (WebExtension + native messaging) | – | – | – | |
@@ -101,7 +101,7 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Feature | Vicinae | Ulauncher | Albert | quick | Notes |
 |---|---|---|---|---|---|
 | Launch application | ✓ | ✓ | ✓ | ✓ | Detached: own session/group, null stdio, `cwd=$HOME`. |
-| `Terminal=true` handling | ✓ (xdg-terminal-exec spec) | ✓ (remap table) | ✓ (heuristic list) | ✓ | quick: `$TERMINAL` → `x-terminal-emulator` → gnome-terminal → konsole → xterm, trying each. |
+| `Terminal=true` handling | ✓ (xdg-terminal-exec spec) | ✓ (remap table) | ✓ (heuristic list) | ✓ | quick: `$TERMINAL` → `x-terminal-emulator` → gnome-terminal → konsole → xterm, trying each. The same path runs `>` commands, with the working directory set per item. |
 | Correct `Exec=` quoting / field codes | ✓ | ✓ | ✓ | ✓ | `exec.argv_of` implements real quote rules; `strip_field_codes` handles `%%`. |
 | Focus existing window instead of relaunch | ✓ (configurable default) | ✓ (`raise_if_started`, X11) | – | – | |
 | Open file with default handler | ✓ | ✓ | ✓ | ✓ | `xdg-open`. |
@@ -238,7 +238,7 @@ Cost is judged against this specific stack: GNOME 46 on X11, Blood, the `ui` pac
 7. **Icons in results.** The biggest felt difference against all three rivals. → Resolve `Icon=` through the hicolor/Adwaita theme (name → path, with the standard size/scale search order), load PNG/SVG through `ui`, cache by path, and leave files and folders on MIME-generic fallbacks. Several days, and SVG support is whatever `ui` gives you.
 8. **Multi-monitor and scale.** `quick_x11_screen_size` returns the X11 *root* size, which on multi-head is the union of all outputs, so `main.place` centres the panel across the combined desktop and it straddles the seam. → Add a RANDR (or Xinerama) query to `x11_panel.c` returning the CRTC under the pointer, and have `main.place` centre within it; carry the scale factor into the `panel` constants. The query is ~40 lines of xcb; plumbing scale through fixed pt constants is the larger half.
 9. **Window switching.** Cheap on X11 and genuinely useful daily. → Read `_NET_CLIENT_LIST` + `_NET_WM_NAME` + `WM_CLASS` in the C shim, emit `Kind` rows, activate with the `_NET_ACTIVE_WINDOW` client message `present` already sends. Reuses the existing focus machinery; the only new concept is a live (non-indexed) source.
-10. **`$PATH` command search.** `Kind.Command` has a weight, a label and an exec plan already. → Walk `$PATH` once per daemon start into the catalog, or gate behind a `>` prefix to avoid polluting the general query space. Small; the design question (always-on vs. triggered) costs more than the code.
+10. ~~**`$PATH` command search.**~~ Done as the triggered half: `> cmd` runs a command line in a terminal, `dir > cmd` picks the directory, and Shift+Enter opens a terminal at the selected folder. The always-on half — walking `$PATH` into the catalog so a bare `htop` ranks as a row — is still absent, and was the part judged to pollute the general query space.
 
 ### Tier 3 — worth doing, not cheap
 

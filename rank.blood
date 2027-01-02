@@ -316,7 +316,7 @@ priv fn ahead(a_score: i64, a: quick.catalog.Item, b_score: i64, b: quick.catalo
 }
 
 /// Inserts into an already-sorted list, keeping at most `limit` entries.
-priv fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Scored, limit: u64) {
+pub fn insert_ranked(mut out: Vec<Scored>, items: [quick.catalog.Item], hit: Scored, limit: u64) {
     if limit == 0u64 { return }
     // One compare before the walk. `out` is sorted by this same strict total
     // order, so a hit that cannot beat its last entry cannot place at all once
@@ -535,6 +535,137 @@ priv fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64)
 /// query's match set is *nothing* by convention, not everything, so narrowing
 /// from it would return nothing forever — which is exactly what happened the
 /// first time this shipped.
+/// Whether a query is asking about paths rather than names.
+///
+/// A query starting with `/` or `~/` is a path, and nothing else is. Files are
+/// indexed by their BASENAME — deliberately, because folding the full path into
+/// the match text sets nearly every bit of the presence mask and destroys the
+/// cheap rejection everything else depends on. So `/home/u/Doc` could not match
+/// anything at all before this: the name is `Doc...`, never the path.
+pub fn is_path_query(q: str) -> bool {
+    q.starts_with("/") || q.starts_with("~/")
+}
+
+/// ASCII-lowercases one byte.
+priv fn lo(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// Case-insensitive `starts_with`, without building a lowercased copy.
+pub fn starts_with_ci(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() { return false }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if lo(hay.byte(i)) != lo(needle.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Case-insensitive search for `needle` starting at a path COMPONENT, without
+/// building a lowercased copy.
+///
+/// Only positions that begin a component are tried — the start of the string,
+/// or just after a `/`. That is both the right meaning and the fast one:
+///
+///   - Meaning: `/Doc` should find `/home/u/Documents`, but nothing should
+///     match the `ocum` inside it. A mid-component hit in a path is noise.
+///   - Speed: a 50-character path has ~5 component starts instead of ~50
+///     positions, so the scan is an order of magnitude shorter. Trying every
+///     offset over a 64,000-path index cost 8.8 ms per keystroke, against an
+///     8 ms budget.
+pub fn contains_ci_at_component(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let last = hay.len() - needle.len()
+    let at: u64 = 0u64
+    while at <= last {
+        // Position 0, or immediately after a separator.
+        if at == 0u64 || hay.byte(at - 1u64) == 47u8 {
+            let j: u64 = 0u64
+            let hit = true
+            while j < needle.len() {
+                if lo(hay.byte(at + j)) != lo(needle.byte(j)) {
+                    hit = false
+                    break
+                }
+                j += 1u64
+            }
+            if hit { return true }
+        }
+        at += 1u64
+    }
+    false
+}
+
+/// Scores a path query against a full path, or `.None` when it does not match.
+///
+/// Two tiers only, because a path is typed rather than guessed at: either the
+/// path starts with what was typed, or the typed text appears somewhere in it.
+/// No subsequence or initials matching — `/usr/bin` must not surface the
+/// scattered-letter coincidences that make sense for an application name and
+/// nonsense for a path.
+///
+/// Shallower paths win ties, so `/home/u/Code` comes before
+/// `/home/u/Code/vendor/pkg/Code`.
+pub fn path_score(q: str, path: str) -> std.Option<i64> {
+    if q.is_empty() { return .None }
+    // Cheapest test first: a path that does not contain the query at all is
+    // the overwhelmingly common case on a 64,000-entry index.
+    let prefix = starts_with_ci(path, q)
+    if !prefix && !contains_ci_at_component(path, q) { return .None }
+    let depth = 0i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 { depth += 1i64 }
+        i += 1u64
+    }
+    if prefix { return .Some(T_PREFIX - depth) }
+    .Some(T_SUBSTR - depth)
+}
+
+test "a path query is recognised only when it looks like a path" {
+    assert is_path_query("/home/u")
+    assert is_path_query("~/code")
+    assert is_path_query("/")
+    // Ordinary searches are not paths, even when they contain a slash later.
+    assert !is_path_query("firefox")
+    assert !is_path_query("a/b")
+    assert !is_path_query("~bob")
+    assert !is_path_query("")
+}
+
+test "case-insensitive matching needs no lowercased copy" {
+    assert starts_with_ci("/home/U/Code", "/home/u/c")
+    assert !starts_with_ci("/home/u", "/etc")
+    assert starts_with_ci("/a", "")
+    assert !starts_with_ci("/a", "/abc")
+    assert contains_ci_at_component("/home/U/Code", "u/co")
+    assert contains_ci_at_component("/home/u/Code", "CODE")
+    assert !contains_ci_at_component("/home/u/Code", "zzz")
+    assert contains_ci_at_component("/a", "")
+    // A component start only: the `ode` inside `Code` is not a match, but
+    // `Code` itself is.
+    assert !contains_ci_at_component("/home/u/Code", "ode")
+    assert contains_ci_at_component("/home/u/Code", "Code")
+}
+
+test "a path scores by prefix first, then substring, shallower first" {
+    let pre = path_score("/home/u/co", "/home/u/code") ?? 0i64
+    let sub = path_score("code", "/home/u/code") ?? 0i64
+    assert pre > sub
+    // Same match, shallower path wins.
+    let shallow = path_score("/home/u/code", "/home/u/code") ?? 0i64
+    let deep = path_score("/home/u/code", "/home/u/code/vendor/pkg") ?? 0i64
+    assert shallow > deep
+    // No match at all.
+    assert path_score("/etc", "/home/u/code") is .None
+    assert path_score("", "/home/u/code") is .None
+    // And crucially NOT a subsequence match: scattered letters are not a path.
+    assert path_score("/h/u/c", "/home/u/code") is .None
+    // A whole component matches wherever it sits; a fragment of one does not.
+    assert path_score("code", "/home/u/code") is .Some(_)
+    assert path_score("ode", "/home/u/code") is .None
+}
+
 pub fn is_append(prev: str, next: str) -> bool {
     !prev.is_empty() && next.len() > prev.len() && next.starts_with(prev)
 }

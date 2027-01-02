@@ -1,0 +1,140 @@
+/// The terminal syntax: running a command, and choosing where it runs.
+///
+/// Three things the panel could not do before, which together replace
+/// "open the folder, open a terminal in it, then type the command":
+///
+///   > npm run dev            run a command, starting in $HOME
+///   ~/code/app > npm run dev run it in that folder
+///   /var/log >               just open a terminal there
+///
+/// The `>` is the whole grammar. Everything before it is a directory,
+/// everything after it is a command line, and either side may be empty.
+///
+/// Pure: no services, so the parsing is tested without a shell anywhere near
+/// it. `quick.exec` turns the result into argv.
+namespace quick.term
+
+/// A parsed terminal request: run `cmd` in `dir`.
+///
+/// `cmd` empty means "just open a terminal there", which is a real request and
+/// not a parse failure.
+@derive(Eq, Show)
+pub struct Request {
+    pub dir: str
+    pub cmd: str
+}
+
+/// Expands a leading `~` against `home`.
+///
+/// Only a leading one, and only when it is the whole path or is followed by a
+/// separator: `~/code` is the home directory, but `~user/code` is someone
+/// else's and this does not pretend to resolve it.
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        if home.is_empty() { return path.clone() }
+        return "${home}${path[1u64..path.len()]}"
+    }
+    path.clone()
+}
+
+/// Parses a query into a terminal request, or `.None` when it is not one.
+///
+/// A query is a terminal request exactly when it contains `>`. That is a
+/// character almost never typed into a launcher for any other reason, and
+/// requiring it means an ordinary search can never be mistaken for a command —
+/// which matters, because a command is the one result here that is handed to a
+/// shell.
+pub fn parse(q: str, home: str) -> std.Option<Request> {
+    let cut = std.u64.MAX
+    let i: u64 = 0u64
+    while i < q.len() {
+        if q.byte(i) == 62u8 {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    if cut == std.u64.MAX { return .None }
+
+    let left = q[0u64..cut].trim().clone()
+    let right = q[cut + 1u64..q.len()].trim().clone()
+    // A bare `>` with nothing on either side is someone starting to type, not
+    // a request to open a terminal in their home directory. Offering an action
+    // for it would put a launchable row under the cursor before the user has
+    // said anything.
+    if left.is_empty() && right.is_empty() { return .None }
+
+    .Some(Request {
+        dir: if left.is_empty() { home.clone() } else { expand_home(left, home) }
+        cmd: right
+    })
+}
+
+/// The row title for a request: what will happen, in words.
+pub fn title(r: Request) -> str {
+    if r.cmd.is_empty() { return "Open a terminal" }
+    "Run: ${r.cmd}"
+}
+
+/// The row subtitle: where it will happen. Shown on every terminal row,
+/// because "which directory" is the entire question a command like `rm *`
+/// depends on.
+pub fn subtitle(r: Request) -> str {
+    "in ${r.dir}"
+}
+
+test "a query with no angle bracket is not a terminal request" {
+    assert parse("firefox", "/home/u") is .None
+    assert parse("notes.md", "/home/u") is .None
+    assert parse("2+2", "/home/u") is .None
+    // Nor is a lone `>`, which is mid-typing.
+    assert parse(">", "/home/u") is .None
+    assert parse("  >  ", "/home/u") is .None
+}
+
+test "a bare command runs in the home directory" {
+    let r = parse("> npm run dev", "/home/u") ?? return assert false
+    assert r.dir == "/home/u"
+    assert r.cmd == "npm run dev"
+}
+
+test "a directory before the bracket is where it runs" {
+    let r = parse("/var/log > tail -f syslog", "/home/u") ?? return assert false
+    assert r.dir == "/var/log"
+    assert r.cmd == "tail -f syslog"
+}
+
+test "an empty command means open a terminal there" {
+    let r = parse("/var/log >", "/home/u") ?? return assert false
+    assert r.dir == "/var/log"
+    assert r.cmd.is_empty()
+    assert title(r) == "Open a terminal"
+    assert subtitle(r) == "in /var/log"
+}
+
+test "a tilde is expanded, and only where it means the home directory" {
+    let r = parse("~/code/app > ls", "/home/u") ?? return assert false
+    assert r.dir == "/home/u/code/app"
+    assert expand_home("~", "/home/u") == "/home/u"
+    assert expand_home("~/x", "/home/u") == "/home/u/x"
+    // Another user's home is not ours to guess at.
+    assert expand_home("~bob/x", "/home/u") == "~bob/x"
+    // A tilde in the middle is an ordinary character.
+    assert expand_home("/a/~/b", "/home/u") == "/a/~/b"
+    // With no HOME there is nothing to expand to, so it is left alone.
+    assert expand_home("~/x", "") == "~/x"
+}
+
+test "only the first bracket splits, so a command may contain more" {
+    // `>` is a redirect, and a command line is allowed to have one.
+    let r = parse("/tmp > echo hi > out.txt", "/home/u") ?? return assert false
+    assert r.dir == "/tmp"
+    assert r.cmd == "echo hi > out.txt"
+}
+
+test "the row says what will run and where" {
+    let r = parse("~/code > git status", "/home/u") ?? return assert false
+    assert title(r) == "Run: git status"
+    assert subtitle(r) == "in /home/u/code"
+}

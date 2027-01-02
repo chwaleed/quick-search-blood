@@ -63,6 +63,8 @@ enum Msg {
     Copy
     /// Move the selected file or folder to the trash.
     Trash
+    /// Open a terminal in the selected folder, or in a file's folder.
+    TermHere
     /// The clipboard poll timer fired.
     PollClip
     Activate
@@ -129,6 +131,13 @@ struct State {
     /// be replaced by popping exactly that many rather than rebuilding a
     /// 300k-entry catalog on every copy.
     clip_count: u64 = 0u64
+    /// `$HOME`, sampled once at startup. `refresh` stays free of the
+    /// environment service so it remains testable, so the value is carried
+    /// here rather than read where it is used.
+    home: str = ""
+    /// The terminal request the current query describes, if any. Rebuilt into
+    /// an item by `activate`; see `quick.term`.
+    term: std.Option<quick.term.Request> = .None
     /// A watch event said the tree changed in a way one pass cannot repair —
     /// too many events to apply one by one, or a kernel overflow — so the
     /// index needs a full re-walk. Acted on like `restat`: only while hidden.
@@ -136,6 +145,8 @@ struct State {
     /// Set by `update`, acted on by the daemon loop, which owns X11.
     copy_text: str = ""
     trash: bool = false
+    /// Set by `update`, acted on by the loop, which owns the process service.
+    term_here: bool = false
     poll_clip: bool = false
     /// Verbosity and the startup instant, so any function holding `State` can
     /// log without re-reading the environment. See `quick.log`.
@@ -356,6 +367,33 @@ fn push_grouped_hits(mut s: State, picks: [u64], hits: [quick.rank.Scored], per_
     }
 }
 
+/// Fills the rows with files and folders whose full path matches `q`.
+///
+/// Separate from the ordinary scan because it matches a different field: the
+/// index stores basenames, so this is the one place `action` is the haystack.
+/// Kept to `MAX_RESULTS` by the same insertion-ranked selection the name path
+/// uses, so a `/` query does not try to order 64,000 candidates.
+fn fill_paths(mut s: State, q: str) {
+    let want = quick.term.expand_home(q, s.home)
+    let best: Vec<quick.rank.Scored> = []
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        let it = s.items[i]
+        let at = i
+        i += 1u64
+        if !(it.kind is .File) && !(it.kind is .Folder) { continue }
+        let score = quick.rank.path_score(want, it.action) ?? continue
+        quick.rank.insert_ranked(mut best, s.items.view_of(), quick.rank.Scored {
+            index: at
+            score: score + it.frec
+            hit_at: 0u64
+            hit_len: 0u64
+        }, MAX_RESULTS)
+    }
+    let picks = quick.rank.indices(best.view_of())
+    push_grouped_hits(mut s, picks.view_of(), best.view_of(), MAX_PER_KIND)
+}
+
 /// Rebuilds the result list for the current query.
 ///
 /// Order follows the design: the calculator answer is pinned first when the
@@ -372,6 +410,42 @@ fn refresh(mut s: State) {
         s.last_query = ""
         s.last_hits = []
         fill_recents(mut s)
+        settle_height(mut s)
+        return
+    }
+
+    // A terminal request owns the whole query, so it is answered on its own and
+    // nothing else is searched. `> rm -rf build` must not also offer a file
+    // called `build` one row below the command that deletes it.
+    s.term = .None
+    if quick.term.parse(q, s.home) is .Some(req) {
+        // Held in `State`, not pushed into `items`: the catalog has clipboard
+        // entries pinned to its tail and is spliced on every open, so growing
+        // it by a row per keystroke would both corrupt `clip_count` and leak.
+        // The row is synthetic, like the calculator and web rows, and
+        // `activate` rebuilds the item from the request.
+        s.rows.push(quick.panel.Row {
+            title: quick.term.title(req)
+            subtitle: quick.term.subtitle(req)
+            kind: .Command
+        })
+        s.picks.push(SYNTHETIC)
+        s.term = .Some(req)
+        settle_height(mut s)
+        return
+    }
+
+    // A path query searches full paths instead of basenames, and nothing else:
+    // `/usr/bin` is a location, so an application whose *name* happens to
+    // contain those letters is not what was asked for.
+    if quick.rank.is_path_query(q) {
+        fill_paths(mut s, q)
+        s.rows.push(quick.panel.Row {
+            title: "Search the web for \"${q}\""
+            subtitle: ""
+            kind: .Web
+        })
+        s.picks.push(SYNTHETIC)
         settle_height(mut s)
         return
     }
@@ -523,6 +597,9 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     // it is not a Char key, so it actually reaches us.
     v.key(ui.KeyIn.Insert, PRIMARY, .Copy)
     v.key(ui.KeyIn.Delete, ui.Mods { shift: true }, .Trash)
+    // Open a terminal where the selected row lives. Enter is not a Char key,
+    // so unlike a letter chord this one actually reaches us.
+    v.key(ui.KeyIn.Enter, ui.Mods { shift: true }, .TermHere)
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio, std.sys.Clock } {
@@ -605,6 +682,9 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
         .Trash => {
             if s.selected < s.rows.len() { s.trash = true }
         }
+        .TermHere => {
+            if s.selected < s.rows.len() { s.term_here = true }
+        }
         .PollClip => s.poll_clip = true
         .Activate => {
             if s.rows.len() > 0u64 { s.launch = true }
@@ -642,6 +722,16 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
     if s.selected >= s.rows.len() { return "" }
     let kind = s.rows[s.selected].kind
     if kind is .Calc { return "" }
+    // A typed terminal request. Not learned from: the frecency key would be
+    // the command line itself, so every distinct command would accumulate its
+    // own entry and the store would grow without bound.
+    if s.term is .Some(req) {
+        let it = quick.catalog.Item.new(.Command, "terminal", "", req.cmd.clone(), "")
+        it.terminal = true
+        it.cwd = req.dir.clone()
+        let _ = try { quick.exec.launch(it)? } catch { std.sys.IoError { .. } => () }
+        return ""
+    }
     if kind is .Web {
         // `exec.plan` turns a `.Web` item's action into a search URL, so the
         // raw query is what goes in.
@@ -918,6 +1008,36 @@ fn do_copy(mut s: State) needs { quick.X11, std.sys.Stdio, std.sys.Clock } {
     }
 }
 
+/// Opens a terminal in the folder the selected row lives in.
+///
+/// A folder row means that folder; a file row means the folder containing it,
+/// because "open a terminal at this file" can only sensibly mean its
+/// directory. Anything else has no directory and is ignored rather than
+/// guessed at.
+fn term_here(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if s.selected >= s.rows.len() { return }
+    let kind = s.rows[s.selected].kind
+    if !(kind is .File) && !(kind is .Folder) {
+        s.log.debug("terminal: ignored, a ${kind} row has no folder")
+        return
+    }
+    let ix = s.picks[s.selected]
+    if ix == SYNTHETIC || ix >= s.items.len() { return }
+    let path = s.items[ix].action.clone()
+    let dir = if kind is .Folder { path.clone() } else { std.path.parent(path.clone()) ?? "" }
+    if dir.is_empty() {
+        s.log.warn("terminal: ${path} has no containing folder")
+        return
+    }
+    let it = quick.catalog.Item.new(.Command, "terminal", "", "", "")
+    it.terminal = true
+    it.cwd = dir.clone()
+    try { quick.exec.launch(it)? } catch {
+        std.sys.IoError { .. } => s.log.error("terminal: could not open a terminal in ${dir}")
+    }
+    s.log.info("terminal: opened in ${dir}")
+}
+
 /// Moves the selected file or folder to the trash.
 ///
 /// Only files and folders: there is no sense in which an application entry or
@@ -1045,6 +1165,7 @@ fn run_daemon() -> u8
     }
     state.log.info("daemon starting: pid ${std.sys.Process.pid()}, log level ${state.log.level}")
 
+    state.home = std.sys.Env.var("HOME") ?? ""
     build_index(mut state)
     state.frec = quick.frecency.load()
     state.now_ns = std.time.wall_ns()
@@ -1222,6 +1343,14 @@ fn run_daemon() -> u8
         if !state.copy_text.is_empty() {
             do_copy(mut state)
             state.visible = false
+        }
+
+        if state.term_here {
+            state.term_here = false
+            term_here(state)
+            state.visible = false
+            state.query = ""
+            refresh(mut state)
         }
 
         if state.trash {
@@ -1759,6 +1888,83 @@ test "the panel does not resize while a query is being typed" {
         refresh(mut s)
         assert s.panel_h < settled
     }
+}
+
+test "a terminal request answers alone, with nothing else under it" {
+    // `> rm -rf build` must not also offer a folder called `build` one row
+    // below the command that would delete it.
+    let s = State { home: "/home/u" }
+    s.items.push(quick.catalog.Item.new(.Folder, "build", "", "/home/u/build", ""))
+    s.query = "> rm -rf build"
+    refresh(mut s)
+    assert s.rows.len() == 1u64
+    assert s.rows[0].kind is .Command
+    assert s.rows[0].title == "Run: rm -rf build"
+    assert s.rows[0].subtitle == "in /home/u"
+    assert s.term is .Some(_)
+    // Not even the web fallback, which every other query carries.
+    assert !(s.rows[0].kind is .Web)
+}
+
+test "a directory before the bracket becomes the working directory" {
+    let s = State { home: "/home/u" }
+    s.query = "~/code > npm run dev"
+    refresh(mut s)
+    assert s.rows[0].subtitle == "in /home/u/code"
+    let req = s.term ?? return assert false
+    assert req.dir == "/home/u/code"
+    assert req.cmd == "npm run dev"
+}
+
+test "an empty command after a folder just opens a terminal there" {
+    let s = State { home: "/home/u" }
+    s.query = "/var/log >"
+    refresh(mut s)
+    assert s.rows[0].title == "Open a terminal"
+    assert s.rows[0].subtitle == "in /var/log"
+}
+
+test "the terminal request is dropped when the query stops being one" {
+    let s = State { home: "/home/u" }
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    s.query = "> ls"
+    refresh(mut s)
+    assert s.term is .Some(_)
+    // Regression shape: a stale request would launch a command the user had
+    // already deleted from the box.
+    s.query = "fire"
+    refresh(mut s)
+    assert s.term is .None
+    assert s.rows[0].title == "Firefox"
+}
+
+test "a path query searches full paths, not names" {
+    let s = State { home: "/home/u" }
+    s.items.push(quick.catalog.Item.new(.App, "Documents Helper", "", "dochelper", ""))
+    s.items.push(quick.catalog.Item.new(.Folder, "Documents", "", "/home/u/Documents", ""))
+    s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/u/Documents/notes.md", ""))
+    s.query = "/home/u/Doc"
+    refresh(mut s)
+    // The folder and the file match by path; the application does not, even
+    // though its NAME contains "Documents".
+    let titles = ""
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        titles = "${titles}|${s.rows[i].title}"
+        i += 1u64
+    }
+    assert titles.contains("Documents")
+    assert titles.contains("notes.md")
+    assert !titles.contains("Documents Helper")
+}
+
+test "a tilde path query resolves against home" {
+    let s = State { home: "/home/u" }
+    s.items.push(quick.catalog.Item.new(.Folder, "Downloads", "", "/home/u/Downloads", ""))
+    s.query = "~/Down"
+    refresh(mut s)
+    assert s.rows.len() > 0u64
+    assert s.rows[0].title == "Downloads"
 }
 
 test "a destructive session action needs a deliberate query" {

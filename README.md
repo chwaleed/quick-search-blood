@@ -28,6 +28,11 @@ No modes, no prefixes — one search box for all of it.
 | **Convert units** | `10 km to mi` · `72f to c` · `5gb to mb` · `90 min to h` | `6.213712 mi` · `22.222222 C` · `5,000 MB` · `1.5 h` |
 | **Reuse a copied item** | any part of its text | Puts it back on your clipboard. Last 64 items. |
 | **Session actions** | `lock` · `suspend` · `log out` · `restart` · `power off` | Does it. Needs 3+ letters, so `po` can't power off your machine. |
+| **Run a command** | `> npm run dev` | Opens a terminal, runs it, leaves the window open |
+| **Run it in a folder** | `~/code/app > npm run dev` | Same, but starting in that folder |
+| **Open a terminal in a folder** | `/var/log >` | Just opens a terminal there |
+| **Terminal at a result** | find a folder, then <kbd>Shift</kbd>+<kbd>Enter</kbd> | Opens a terminal in it (in its parent, for a file) |
+| **Search by path** | `/home/you/Doc` · `~/Downloads` | Matches full paths instead of filenames |
 | **Search the web** | anything | Always the last row, as a fallback. |
 | **Reopen what you use** | *(nothing — just open it)* | An empty box offers the 6 things you launch most. |
 
@@ -39,6 +44,8 @@ No modes, no prefixes — one search box for all of it.
 | **A bare number does nothing** | Typing `2` shows no answer on purpose, so it can't push your apps down. |
 | **Clipboard history is memory-only** | Never written to disk, gone when the launcher stops. It won't save your passwords to a file. |
 | **Skipped from file results** | Hidden folders, `node_modules`, `venv`, `build`, `dist`, `target`, `vendor`, `__pycache__`, `snap`. |
+| **`>` is the whole terminal grammar** | Before it is a folder, after it is a command, either may be empty. A command is the one thing here passed to a shell, because you typed it out — pipes and redirects work. |
+| **Path search is by component** | `/Doc` finds `/home/you/Documents`, but nothing matches the `ocum` inside it. |
 | **It learns** | Things you open often win ties. Pick Chromium for `ch` once and `ch` means Chromium after that. Stored in `~/.local/share/quick/frecency.tsv` — delete it to reset. |
 
 
@@ -121,6 +128,7 @@ leaves everything else on your system untouched. Your search history in
 | <kbd>Tab</kbd> | Fill the box with the selected name and keep typing |
 | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Show a file in your file manager |
 | <kbd>Ctrl</kbd>+<kbd>Insert</kbd> | Copy — a file's path, or a calculator answer |
+| <kbd>Shift</kbd>+<kbd>Enter</kbd> | Open a terminal in the selected folder |
 | <kbd>Shift</kbd>+<kbd>Del</kbd> | Move the selected file or folder to the trash |
 | <kbd>Esc</kbd> | Clear what you typed; press again to close |
 | Click anywhere outside | Close |
@@ -223,7 +231,7 @@ Honest list, not a roadmap.
 |---|---|
 | **X11 only** | Wayland needs a different approach to global shortcuts and window placement |
 | **No icons** | Applications and settings panes show as text, no icon |
-| **No `$PATH` commands** | You can't type `htop` to run a terminal program with no desktop entry |
+| **No bare `$PATH` search** | Typing `htop` alone won't find it — use `> htop` to run it in a terminal |
 | **No "no results" message** | An empty list just looks empty |
 | **Launch failures are silent** | Nothing shown in the panel; the reason goes to the log |
 | **Corners are hard-edged** | X11 gives a 1-bit window shape to cut them with, and there's no alpha to soften it |

@@ -216,7 +216,7 @@ priv fn terminal_exec_flag(term: str) -> str {
 
 /// Argv for an item, given the terminal `launch` resolved from the environment.
 /// Empty means "nothing to spawn".
-pub fn plan(it: quick.catalog.Item, term: str) -> Vec<str> {
+pub fn plan(it: quick.catalog.Item, term: str, shell: str) -> Vec<str> {
     match it.kind {
         // The panel copies the result to the clipboard instead.
         .Calc => []
@@ -235,12 +235,32 @@ pub fn plan(it: quick.catalog.Item, term: str) -> Vec<str> {
         // `xdg-open` picks the file manager for a folder too, so both kinds
         // route through the user's own associations rather than a guess.
         .File | .Folder => ["xdg-open", it.action.clone()]
-        // Split into argv, never handed to `sh -c`. The action of a `.Command`
-        // row is a string the user fuzzy-matched their way to; evaluating its
-        // metacharacters is how a typo in a launcher trashes a directory. The
-        // cost is that a pipe or a redirect is not available, which is what a
-        // terminal is for.
-        .Command => argv_of(it.action)
+        // A command the user typed after `>`, run in a terminal.
+        //
+        // This one IS handed to a shell, which every other path here refuses
+        // to do. The distinction is where the string came from: an item the
+        // user fuzzy-matched their way to must never have its metacharacters
+        // evaluated, because a typo would then run something nobody typed.
+        // A `>` command is the opposite — it was typed out verbatim, it is
+        // shown verbatim on the row before Enter, and a command line without
+        // pipes or redirects is not a command line.
+        //
+        // The shell is re-exec'd afterwards so the window stays open: the
+        // output of what you just ran is the reason you asked for a terminal.
+        .Command => {
+            if !it.terminal { return argv_of(it.action) }
+            // No command: just open the emulator, which starts the user's
+            // shell in whatever directory we spawn it from. This is the
+            // "open a terminal here" row.
+            if it.action.is_empty() { return [term.clone()] }
+            // `$SHELL` is resolved by the caller rather than expanded inside
+            // the command string: Blood's own `${...}` interpolation makes a
+            // literal `${SHELL:-/bin/sh}` awkward to write, and a bare
+            // `exec $SHELL` with SHELL unset closes the window instead of
+            // leaving a prompt.
+            let sh = if shell.is_empty() { "/bin/sh" } else { shell.clone() }
+            [term.clone(), terminal_exec_flag(term), sh.clone(), "-c", "${it.action}; exec ${sh}"]
+        }
         // A clip is copied back, not launched. The daemon owns the X11
         // selection directly, so there is no argv for this.
         .Clip => []
@@ -326,10 +346,19 @@ pub fn run_argv(argv: [str], cwd: str) -> str needs { std.sys.Process } fails { 
 /// Fails with the spawn error, which `reason` turns into the row text: a dead
 /// `Exec` closes the panel and does nothing only because the call site throws
 /// this away.
+/// Where a launch starts: the item's own directory when it has one, else the
+/// user's home. A terminal row carries the folder the user picked; everything
+/// else starts where a desktop launch would.
+priv fn where_to_run(it: quick.catalog.Item, home: str) -> str {
+    if it.cwd.is_empty() { return home.clone() }
+    it.cwd.clone()
+}
+
 pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
-    if !it.terminal || (it.kind != .App && it.kind != .Setting) {
-        spawn_detached(plan(it, "").view_of(), home)?
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    if !it.terminal || (it.kind != .App && it.kind != .Setting && it.kind != .Command) {
+        spawn_detached(plan(it, "", shell).view_of(), where_to_run(it, home))?
         return
     }
     // Walk the candidates until one spawns. Only the last one's failure is
@@ -337,12 +366,12 @@ pub fn launch(it: quick.catalog.Item) needs { std.sys.Process, std.sys.Env } fai
     let cands = terminals(std.sys.Env.var("TERMINAL") ?? "")
     let i: u64 = 0u64
     while i < cands.len() {
-        let argv = plan(it, cands[i])
+        let argv = plan(it, cands[i], shell.clone())
         if i + 1u64 == cands.len() {
-            spawn_detached(argv.view_of(), home)?
+            spawn_detached(argv.view_of(), where_to_run(it, home))?
             return
         }
-        let attempt = try spawn_detached(argv.view_of(), home)
+        let attempt = try spawn_detached(argv.view_of(), where_to_run(it, home))
         if attempt.is_ok() { return }
         i += 1u64
     }
@@ -436,7 +465,7 @@ test "a multi-byte character encodes byte by byte" {
 
 test "an app plans its parsed Exec" {
     let it = quick.catalog.Item.new(.App, "Firefox", "Browse", "firefox --new-window", "")
-    let p = plan(it, "xterm")
+    let p = plan(it, "xterm", "/bin/bash")
     assert p.len() == 2u64
     assert p[0] == "firefox"
     assert p[1] == "--new-window"
@@ -448,7 +477,7 @@ test "a terminal app keeps all its arguments, per emulator" {
     // failure was invisible.
     let it = quick.catalog.Item.new(.App, "htop", "", "htop -d 5", "")
     it.terminal = true
-    let g = plan(it, "gnome-terminal")
+    let g = plan(it, "gnome-terminal", "/bin/bash")
     assert g.len() == 5u64
     assert g[0] == "gnome-terminal"
     assert g[1] == "--"
@@ -456,24 +485,24 @@ test "a terminal app keeps all its arguments, per emulator" {
     assert g[3] == "-d"
     assert g[4] == "5"
     // konsole is the same; an absolute $TERMINAL still matches on basename.
-    assert plan(it, "/usr/bin/konsole")[1] == "--"
+    assert plan(it, "/usr/bin/konsole", "/bin/bash")[1] == "--"
     // xterm has no `--` separator and takes the rest of the line after `-e`.
-    let x = plan(it, "xterm")
+    let x = plan(it, "xterm", "/bin/bash")
     assert x.len() == 5u64
     assert x[1] == "-e"
     assert x[4] == "5"
     // Debian's alternative is required to behave like xterm here.
-    assert plan(it, "x-terminal-emulator")[1] == "-e"
+    assert plan(it, "x-terminal-emulator", "/bin/bash")[1] == "-e"
 }
 
 test "files and folders go through xdg-open" {
     let f = quick.catalog.Item.new(.File, "notes.md", "", "/home/u/notes.md", "")
-    let pf = plan(f, "xterm")
+    let pf = plan(f, "xterm", "/bin/bash")
     assert pf.len() == 2u64
     assert pf[0] == "xdg-open"
     assert pf[1] == "/home/u/notes.md"
     let d = quick.catalog.Item.new(.Folder, "src", "", "/home/u/my src", "")
-    let pd = plan(d, "xterm")
+    let pd = plan(d, "xterm", "/bin/bash")
     // The path is an argv element, so a space in it needs no quoting.
     assert pd[1] == "/home/u/my src"
 }
@@ -482,21 +511,21 @@ test "a command is split into argv and never reaches a shell" {
     // Metacharacters stay literal arguments: a launcher that evaluates them on
     // a fuzzy-matched string is how a typo removes a directory.
     let it = quick.catalog.Item.new(.Command, "Run: git status", "", "git status | head -5", "")
-    let p = plan(it, "xterm")
+    let p = plan(it, "xterm", "/bin/bash")
     assert p.len() == 5u64
     assert p[0] == "git"
     assert p[1] == "status"
     assert p[2] == "|"
     // Quoting still groups, so an argument with a space survives whole.
     let q = quick.catalog.Item.new(.Command, "", "", "git commit -m \"two words\"", "")
-    let pq = plan(q, "xterm")
+    let pq = plan(q, "xterm", "/bin/bash")
     assert pq.len() == 4u64
     assert pq[3] == "two words"
 }
 
 test "a web search opens the encoded URL" {
     let it = quick.catalog.Item.new(.Web, "Search the web", "", "blood lang", "")
-    let p = plan(it, "xterm")
+    let p = plan(it, "xterm", "/bin/bash")
     assert p.len() == 2u64
     assert p[0] == "xdg-open"
     assert p[1] == "https://www.google.com/search?q=blood%20lang"
@@ -504,15 +533,15 @@ test "a web search opens the encoded URL" {
 
 test "a calculator result spawns nothing" {
     let it = quick.catalog.Item.new(.Calc, "4", "2 + 2", "4", "")
-    assert plan(it, "xterm").len() == 0u64
+    assert plan(it, "xterm", "/bin/bash").len() == 0u64
 }
 
 test "an item with an empty action plans nothing to spawn" {
     let it = quick.catalog.Item.new(.App, "Broken", "", "", "")
-    assert plan(it, "xterm").len() == 0u64
+    assert plan(it, "xterm", "/bin/bash").len() == 0u64
     // Even when it asks for a terminal, there is no bare emulator to open.
     it.terminal = true
-    assert plan(it, "xterm").len() == 0u64
+    assert plan(it, "xterm", "/bin/bash").len() == 0u64
 }
 
 test "a spawn failure the item caused is reported, and nothing else is" {
@@ -590,7 +619,7 @@ test "a hostile filename stays one argument everywhere it is used" {
     // because argv needs no quoting and adding any would corrupt the name.
     let nasty = "/home/u/a; rm -rf ~ && $(id) `id` | tee /tmp/x.txt"
     let it = quick.catalog.Item.new(.File, "a.txt", "", nasty.clone(), "")
-    let open = plan(it, "xterm")
+    let open = plan(it, "xterm", "/bin/bash")
     assert open.len() == 2u64
     assert open[1] == nasty
     assert trash_argv(nasty)[3] == nasty
@@ -601,7 +630,7 @@ test "a hostile filename stays one argument everywhere it is used" {
     // A typed command splits on whitespace only; the metacharacters survive as
     // literal arguments rather than being evaluated.
     let cmd = quick.catalog.Item.new(.Command, "", "", "rm -rf ~ ; echo $(id)", "")
-    let p = plan(cmd, "xterm")
+    let p = plan(cmd, "xterm", "/bin/bash")
     assert p.len() == 6u64
     assert p[3] == ";"
     assert p[5] == "$(id)"
