@@ -63,13 +63,18 @@ a window under a live swapchain produces exactly that.
 ## Logging
 
 `QUICK_LOG=error|warn|info|debug|trace` (default `info`). Output goes to stderr
-only — the daemon is started from `~/.config/autostart/quick.desktop`, so
-systemd captures it:
+only — `quick install` runs the daemon as a systemd user unit, so journald
+captures it:
 
 ```sh
-journalctl --user -t quick -b -f        # follow this boot
-journalctl --user -t quick -b | grep WARN
+journalctl --user -u quick.service -f          # follow
+journalctl --user -u quick.service -b | grep WARN
+systemctl --user restart quick.service         # after a rebuild
 ```
+
+To raise the level for the installed daemon, `systemctl --user edit
+quick.service` and add `Environment=QUICK_LOG=debug`, or just run
+`QUICK_LOG=debug ./quick daemon` in a terminal after stopping the unit.
 
 Every line carries `+SECONDS.mmm` since daemon start, because elapsed time is
 the one thing the journal cannot add. Levels: `info` is lifecycle (startup,
