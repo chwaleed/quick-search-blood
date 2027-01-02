@@ -20,36 +20,36 @@ No modes, no prefixes — one search box for all of it.
 
 | Feature | Type this | What you get |
 |---|---|---|
-| **Open an app** | `fire` · `vsc` · `browser` | Launches it. Partial names, initials (`vsc` → Visual Studio Code) and keywords all match. |
-| **Open a settings page** | `wifi` · `bluetooth` · `display` · `sound` · `printers` | Jumps straight to that GNOME Settings page. |
-| **Find a file** | `notes.md` · `report` | Opens it. New files are searchable the moment they appear. |
-| **Find a folder** | `Downloads` · `projects` | Opens it in your file manager. |
-| **Calculate** | `2+2` · `(17*3)/4` · `2^10` · `sqrt(144)` | Answer pinned at the top. |
+| **Open an app** | `fire` · `vsc` · `browser` | Launches it. Partial names, initials (`vsc` → Visual Studio Code) and keywords all match |
+| **Open a settings page** | `wifi` · `bluetooth` · `display` · `sound` · `printers` | Jumps straight to that GNOME Settings page |
+| **Find a file** | `notes.md` · `report` | Opens it. New files are searchable the moment they appear |
+| **Find a folder** | `Downloads` · `projects` | Opens it in your file manager |
+| **Calculate** | `2+2` · `(17*3)/4` · `2^10` · `sqrt(144)` | Answer pinned at the top |
 | **Convert units** | `10 km to mi` · `72f to c` · `5gb to mb` · `90 min to h` | `6.213712 mi` · `22.222222 C` · `5,000 MB` · `1.5 h` |
-| **Reuse a copied item** | any part of its text | Puts it back on your clipboard. Last 64 items. |
-| **Session actions** | `lock` · `suspend` · `log out` · `restart` · `power off` | Does it. Needs 3+ letters, so `po` can't power off your machine. |
+| **Reuse a copied item** | any part of its text | Puts it back on your clipboard. Last 64 items |
+| **Session actions** | `lock` · `suspend` · `log out` · `restart` · `power off` | Does it. Needs 3+ letters, so `po` can't power off your machine |
 | **Run a command** | `> npm run dev` | Opens a terminal, runs it, leaves the window open |
 | **Run it in a folder** | `~/code/app > npm run dev` | Same, but starting in that folder |
 | **Open a terminal in a folder** | `/var/log >` | Just opens a terminal there |
 | **Terminal at a result** | find a folder, then <kbd>Shift</kbd>+<kbd>Enter</kbd> | Opens a terminal in it (in its parent, for a file) |
 | **Search by path** | `/home/you/Doc` · `~/Downloads` | Matches full paths instead of filenames |
 | **Complete a path** | start typing a path, press <kbd>Tab</kbd> | The rest appears in grey as you type; <kbd>Tab</kbd> takes it, one folder at a time |
-| **Search the web** | anything | Always the last row, as a fallback. |
-| **Reopen what you use** | *(nothing — just open it)* | An empty box offers the 6 things you launch most. |
+| **Search the web** | anything | Always the last row, as a fallback |
+| **Reopen what you use** | *(nothing — just open it)* | An empty box offers the 6 things you launch most |
 
 ### Notes on a few of them
 
 | | |
 |---|---|
-| **Units are abbreviations** | `mi`, `km`, `ft`, `in`, `kg`, `mb`, `gb`, `min`, `h`. So `10 km to mi` works, `10 km to miles` does not. |
-| **A bare number does nothing** | Typing `2` shows no answer on purpose, so it can't push your apps down. |
-| **Clipboard history is memory-only** | Never written to disk, gone when the launcher stops. It won't save your passwords to a file. |
-| **Skipped from file results** | Hidden folders, `node_modules`, `venv`, `build`, `dist`, `target`, `vendor`, `__pycache__`, `snap`. |
-| **`>` is the whole terminal grammar** | Before it is a folder, after it is a command, either may be empty. A command is the one thing here passed to a shell, because you typed it out — pipes and redirects work. |
-| **Path search is by component** | `/Doc` finds `/home/you/Documents`, but nothing matches the `ocum` inside it. |
-| **The grey suggestion is only ever for paths** | It never appears on an ordinary search, where guessing the rest of your word would be wrong. It reads the real folder every time, so it also reaches places the index skips — `/usr/`, `/etc/`, `~/.config/`. |
-| **<kbd>Tab</kbd> stops when it isn't sure** | With both `Documents` and `Downloads`, it fills in `Do` and waits. It never guesses between two folders. A folder gains a trailing `/` so the next <kbd>Tab</kbd> walks into it. |
-| **It learns** | Things you open often win ties. Pick Chromium for `ch` once and `ch` means Chromium after that. Stored in `~/.local/share/quick/frecency.tsv` — delete it to reset. |
+| **Units are abbreviations** | `mi`, `km`, `ft`, `in`, `kg`, `mb`, `gb`, `min`, `h`. So `10 km to mi` works, `10 km to miles` does not |
+| **A bare number does nothing** | Typing `2` shows no answer on purpose, so it can't push your apps down |
+| **Clipboard history is memory-only** | Never written to disk, gone when the launcher stops. It won't save your passwords to a file |
+| **Skipped from file results** | Hidden folders, `node_modules`, `venv`, `build`, `dist`, `target`, `vendor`, `__pycache__`, `snap` |
+| **`>` is the whole terminal grammar** | Before it is a folder, after it is a command, either may be empty. A command is the one thing here passed to a shell, because you typed it out — pipes and redirects work |
+| **Path search is by component** | `/Doc` finds `/home/you/Documents`, but nothing matches the `ocum` inside it |
+| **The grey suggestion is only ever for paths** | It never appears on an ordinary search, where guessing the rest of your word would be wrong. It reads the real folder every time, so it also reaches places the index skips — `/usr/`, `/etc/`, `~/.config/` |
+| **<kbd>Tab</kbd> stops when it isn't sure** | With both `Documents` and `Downloads`, it fills in `Do` and waits. It never guesses between two folders. A folder gains a trailing `/` so the next <kbd>Tab</kbd> walks into it |
+| **It learns** | Things you open often win ties. Pick Chromium for `ch` once and `ch` means Chromium after that. Stored in `~/.local/share/quick/frecency.tsv` — delete it to reset |
 
 
 ## Install
