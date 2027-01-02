@@ -5,7 +5,7 @@ useful thing you can do is read a little of it before you write.
 
 ## Getting set up
 
-You need the full toolchain from the [README](README.md#prerequisites): Blood
+You need the full toolchain from the [README](README.md#1-dependencies): Blood
 `0.0.28+`, **Clang 19 or newer** (`pkg/ui` compiles C that uses `#embed`, a C23
 directive Clang 18 does not implement), and **wgpu-native v29** in
 `/usr/local`.
@@ -110,12 +110,12 @@ No `Co-Authored-By` trailers.
 Include your GNOME and session type (`echo $XDG_SESSION_TYPE`), whether the
 daemon is running (`pgrep -x quick`), and the log.
 
-The daemon logs to stderr, which systemd captures when it is started from the
-autostart entry:
+The daemon runs as a systemd user unit, so journald captures its log:
 
 ```sh
-journalctl --user -t quick -b          # this boot
-QUICK_LOG=debug ./quick daemon         # or run it yourself, verbosely
+journalctl --user -u quick.service -b      # this boot
+systemctl --user stop quick.service        # or run it yourself, verbosely:
+QUICK_LOG=debug ./quick daemon
 ```
 
 `QUICK_LOG` takes `error`, `warn`, `info` (the default), `debug` or `trace`.

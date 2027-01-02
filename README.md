@@ -1,18 +1,11 @@
 # quick
 
-A Spotlight-style launcher for GNOME on X11, written in
-[Blood](https://github.com/anomalyco/blood).
+A Spotlight-style launcher for GNOME on X11.
 
-Press <kbd>Ctrl</kbd>+<kbd>Space</kbd>. A borderless panel appears centred near
-the top of the screen. Type. Results rank live, grouped by category.
-<kbd>Enter</kbd> acts on the selected one, <kbd>Esc</kbd> dismisses.
+Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere. A search panel appears. Type a
+few letters, press <kbd>Enter</kbd>. That's it.
 
 ![The quick panel, searching "blue"](docs/media/panel.png)
-
-It searches installed **applications**, **GNOME settings panes**, **files and
-folders** (including roots outside `$HOME`), your **clipboard history**, and
-**session actions**; evaluates **arithmetic and unit conversions** inline; and
-falls back to a **web search**. It learns what you pick.
 
 [![CI](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -20,247 +13,340 @@ falls back to a **web search**. It learns what you pick.
 
 ---
 
-## Why it feels instant
+## What you can do with it
 
-The window is created **once**, at login, and kept hidden with its GPU surface,
-font atlas and index all warm. Opening the panel is one `set_visible`, not a
-process start — so between your keypress and a visible panel there is no Vulkan
-device init, no index load, and no cold start.
+Everything below is reached the same way: <kbd>Ctrl</kbd>+<kbd>Space</kbd>, then
+type. There are no modes to switch between and no prefixes to memorise — all of
+it is one search box.
 
-<kbd>Ctrl</kbd>+<kbd>Space</kbd> runs `quick toggle`, which sends `SIGUSR1` to
-the daemon and exits. That is one `kill(2)` on the hot path: no socket, no port,
-no protocol, and no parsing of untrusted bytes.
+### Open an application
 
-Typing never resizes the window. A query passes through many result counts on
-the way in — `f` matches hundreds, `firefox` matches one — and following each
-one meant an X11 reconfigure and a swapchain rebuild per keystroke. The panel
-now only grows while a query is being typed, so it settles in the first
-keystroke or two and then holds still.
+Type any part of the name. `fire` finds Firefox, `vsc` finds Visual Studio Code
+(initials work), `wifi` finds the Wi-Fi settings even though it's spelled
+"Wi-Fi". Searching also covers an app's keywords, so `browser` finds your
+browser and `spreadsheet` finds LibreOffice Calc.
+
+### Change a system setting
+
+All of GNOME Settings is searchable directly — `wifi`, `bluetooth`, `display`,
+`sound`, `printers`, `mouse`, `power`. It jumps straight to that page instead of
+making you open Settings and hunt for it.
+
+### Find a file or folder
+
+Your home folder is indexed, so type a filename and open it. Folders are
+findable too, not just files.
+
+**New files show up immediately.** Copy, download or save something and it's
+searchable at once — no waiting, no manual refresh. Deleted files disappear from
+results just as fast.
+
+Downloads, Documents and Pictures rank above everything else, since that's where
+things usually are. Hidden folders, `node_modules`, `venv`, `build` and similar
+are skipped so your results aren't full of noise.
+
+### Do quick maths and conversions
+
+Type `2+2`, `(17*3)/4`, `2^10`, `sqrt(144)`. The answer appears at the top,
+ready to copy with <kbd>Ctrl</kbd>+<kbd>Insert</kbd>.
+
+Unit conversions work too, using short unit names:
+
+| Type | Example | Answer |
+|---|---|---|
+| Length | `10 km to mi` | `6.213712 mi` |
+| Temperature | `72f to c` | `22.222222 C` |
+| Data | `5gb to mb` | `5,000 MB` |
+| Time | `90 min to h` | `1.5 h` |
+
+Units are abbreviations — `mi`, `km`, `ft`, `in`, `kg`, `mb`, `gb`, `min`, `h` —
+so `10 km to miles` does not work but `10 km to mi` does. Mass and a few more
+lengths are covered too. `in` works as both a unit and a separator, so
+`5 in to cm` and `1 km in m` both do what they look like.
+
+Typing a plain number like `2` deliberately does *nothing* — otherwise a bare
+number would push an answer above the app you were reaching for.
+
+### Reuse something you copied
+
+Your last 64 clipboard entries are searchable by their contents. Copied an SSH
+command an hour ago? Type part of it and press <kbd>Enter</kbd> to put it back
+on the clipboard.
+
+Clipboard history is kept **in memory only** — never written to disk, and gone
+when the daemon stops. A launcher quietly saving every password you copy into a
+file would be a bad trade.
+
+### Lock, suspend, log out, restart, power off
+
+Type the action: `lock`, `suspend`, `log out`, `restart`, `power off`.
+
+These need at least three letters and must match the start of a word, so `po` +
+<kbd>Enter</kbd> can never shut your machine down by accident.
+
+### Search the web
+
+If nothing local fits, the last row is always a web search for what you typed.
+
+### It learns what you use
+
+Things you open often start winning ties, so the app you actually want rises to
+the top over time. Open the panel with an empty box and it offers the six things
+you launch most — <kbd>Ctrl</kbd>+<kbd>Space</kbd>, <kbd>Enter</kbd> reopens
+your last thing.
+
+It also learns corrections: if you type `ch` and pick Chromium once, `ch` means
+Chromium from then on.
+
+This lives in `~/.local/share/quick/frecency.tsv`. Delete that file to make it
+forget everything.
+
+---
 
 ## Install
 
-### Prerequisites
+There's no packaged release yet, so you build it once. About five minutes.
 
-| Needs | Why |
-|---|---|
-| [Blood](https://github.com/anomalyco/blood) `0.0.28+` | the compiler |
-| **Clang 19+** | `pkg/ui` compiles C that uses `#embed`, a C23 directive Clang 18 does not implement |
-| **wgpu-native v29** in `/usr/local` | the GPU renderer; `ui` already looks there and links it |
-| GNOME on **X11** | the hotkey is a GNOME custom keybinding, and the panel is placed through X11 |
+**You need:** GNOME on **X11** (not Wayland), and `sudo` for two system
+packages. Check your session with:
 
 ```sh
-# Blood
-curl -fsSL https://blood-lang.org/install.sh | sh
+echo $XDG_SESSION_TYPE      # must print: x11
+```
+
+### 1. Dependencies
+
+```sh
+# The Blood compiler
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Clang 19 and the renderer
+# Clang 19 (the UI library needs a C23 feature Clang 18 lacks)
 sudo apt install -y clang-19 lld-19
+
+# The renderer library
 curl -fsSL -o wgpu.zip \
   https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip
-unzip -q wgpu.zip -d wgpu && sudo cp -r wgpu/include/webgpu /usr/local/include/ \
-  && sudo cp wgpu/lib/libwgpu_native.* /usr/local/lib/
+unzip -q wgpu.zip -d wgpu
+sudo cp -r wgpu/include/webgpu /usr/local/include/
+sudo cp wgpu/lib/libwgpu_native.* /usr/local/lib/
 ```
 
-### Build and run
+### 2. Build and install
 
 ```sh
+git clone https://github.com/chwaleed/quick-search-blood.git
+cd quick-search-blood
+
 BLOOD_CC=/usr/bin/clang-19 blood build quick.main -o quick
-./quick install     # binds Ctrl+Space and adds the autostart entry
-./quick daemon      # or just log out and back in
+./quick install
 ```
 
-`install` is idempotent and preserves any custom shortcuts you already have. If
-something already owns <kbd>Ctrl</kbd>+<kbd>Space</kbd> — the ibus input-source
-toggle usually does on a CJK setup — it falls back to
-<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> rather than silently stealing
-it. `./quick uninstall` removes both the binding and the autostart entry.
+`install` binds the shortcut, starts the launcher, sets it to start
+automatically at login, and adds the top-bar button.
 
-## Commands
+### 3. Log out and back in
 
-| Command | What it does |
-|---|---|
-| `quick daemon` | Resident. Builds the index, opens the hidden panel, waits. |
-| `quick toggle` | Shows or hides the panel. Bound to <kbd>Ctrl</kbd>+<kbd>Space</kbd>. |
-| `quick install` | Writes the GNOME keybinding and the autostart entry. |
-| `quick uninstall` | Removes both. |
+The launcher works right away — try <kbd>Ctrl</kbd>+<kbd>Space</kbd> now. The
+**top-bar button** only appears after you log out and back in (GNOME loads
+panel items at startup). If you'd rather not log out, press
+<kbd>Alt</kbd>+<kbd>F2</kbd>, type `r`, press <kbd>Enter</kbd>.
 
-## Keys
+### If Ctrl+Space was already taken
 
-| Key | Action |
-|---|---|
-| <kbd>↓</kbd> / <kbd>↑</kbd> | Move the selection |
-| <kbd>PgDn</kbd> / <kbd>PgUp</kbd> | Move a whole visible page |
-| <kbd>Tab</kbd> | Complete the query to the selected title and keep typing |
-| <kbd>Enter</kbd> | Open the selected result |
-| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Reveal it in the file manager |
-| <kbd>Ctrl</kbd>+<kbd>Insert</kbd> | Copy the result — path, command, or calculator answer |
-| <kbd>Shift</kbd>+<kbd>Del</kbd> | Move the selected file or folder to the trash |
-| <kbd>Esc</kbd> | Clear the query, or hide when already empty |
-| Click outside | Hide, the way Spotlight does |
+Some setups — CJK input methods especially — already use
+<kbd>Ctrl</kbd>+<kbd>Space</kbd> to switch input sources. Rather than silently
+stealing it, `install` uses <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>
+instead and tells you so. You can change it afterwards (see below).
 
-Only non-`Char` keys can be bound: the query field is a focused text input and
-consumes every character key, modifiers included, before a window-scope
-shortcut sees it. That is why copy is <kbd>Ctrl</kbd>+<kbd>Insert</kbd> rather
-than <kbd>Ctrl</kbd>+<kbd>C</kbd>, which the field uses to copy the typed
-query.
-
-## What it searches
-
-**Applications** come from `.desktop` files across `$XDG_DATA_DIRS`, with
-localized names, `Keywords`, and `StartupWMClass` all searchable, and `Exec`
-field codes stripped.
-
-**GNOME settings panes** are indexed too, which takes a deliberate exception:
-every pane is `NoDisplay=true`, because it belongs inside Settings rather than
-the app grid. Honoring that literally meant "wifi", "mouse" and "display" found
-nothing, so the flag is overridden for panes and only for panes, identified by
-the `X-GNOME-Settings-Panel` category.
-
-**Files and folders** come from a breadth-first walk of `$HOME` that skips
-dotted directories, `node_modules`, `__pycache__`, `venv`, `target`, `build`,
-`dist`, `vendor` and `snap`, and never follows symlinks. The folders you
-actually keep things in — Downloads, Documents, Pictures — are indexed first
-and ranked above the rest.
-
-**Arithmetic** evaluates on every keystroke: precedence, parentheses,
-right-associative `^`, twenty functions, three constants, and unit conversion
-across length, mass, temperature, data and time. A bare number is deliberately
-*not* an expression, so typing `2` does not shove an answer above your apps.
-
-## What it learns
-
-Every launch is recorded as an exponentially-decayed count — a 30-day half
-life, one float and one timestamp per item, no visit history. That weight
-becomes a ranking bonus *inside* a match tier, so what you use often wins ties
-but can never beat a better match: typing a full name still finds that name,
-however often you have opened something else.
-
-It also learns **(query → result) pairs**. Choosing Chromium for `ch` once
-makes it stick, because an explicit correction is different from a habit
-inferred from counts — so that bonus is allowed to cross a match tier where the
-per-item one never may.
-
-An empty panel offers the six things you launch most, so
-<kbd>Ctrl</kbd>+<kbd>Space</kbd> then <kbd>Enter</kbd> reopens what you had.
-
-History lives in `~/.local/share/quick/frecency.tsv` and is yours to delete.
-
-## How ranking works
-
-Matching is **tiered**, not a single summed score, because a sum lets a
-keyword hit creep above a name hit:
-
-```
-exact 7000 > prefix 6000 > word-prefix 5000 > initials 4000
-          > substring 3000 > subsequence 2000 > keyword 1000
-```
-
-Within a tier sit the small adjustments: a kind weight, the frecency bonus
-(≤600), and a path-depth penalty. One bonus deliberately crosses a tier —
-applications and settings panes sit 1.5 tiers above files, because a launcher
-is used to launch things far more often than to reach one specific deep path.
-
-Typing narrows **incrementally**: appending a character can only shrink the
-match set, so the next keystroke rescans only the previous candidates. Before
-any of that, a 37-bit character-presence mask rejects most of the index with a
-single `AND`.
-
-## Architecture
-
-```
-Ctrl+Space ──▶ quick toggle ──SIGUSR1──▶ daemon ──▶ set_visible(true)
-                 (one kill(2))            (resident: index + warm window)
-```
-
-| File | Role |
-|---|---|
-| `main.blood` | Argument dispatch, the daemon loop, state, the keyboard map |
-| `panel.blood` | The query field, result rows, geometry, the visual tokens |
-| `catalog.blood` | The `Item` type, the character presence mask, initials |
-| `apps.blood` | `.desktop` parsing, `$PATH` scan, settings panes |
-| `files.blood` | The home-directory filename index |
-| `calc.blood` | Expression and unit-conversion evaluator |
-| `rank.blood` | Tiered scoring with incremental narrowing |
-| `frecency.blood` | Decayed launch counts and learned query pairs |
-| `exec.blood` | Argv construction and detached launching |
-| `install.blood` | The Ctrl+Space binding and autostart entry |
-| `x11_panel.c` | Window properties `pkg/ui` does not set for a focusable panel |
-
-`calc`, `rank`, `catalog`, `frecency` and `panel` are pure; `apps`, `files`,
-`exec` and `install` take injectable services. So nearly everything is testable
-without a screen:
+### Removing it
 
 ```sh
-blood test --engine vm      # no GPU toolchain, no window
-blood test                  # everything, including Fs-backed modules
-blood check && blood lint   # the finish gate
+./quick uninstall
 ```
 
-### Why there is C in a Blood project
+Removes the shortcut, the top-bar button, the icon and the startup entry, and
+leaves everything else on your system untouched. Your search history in
+`~/.local/share/quick/` is left alone — delete that folder too for a clean sweep.
 
-`x11_panel.c` exists because `pkg/ui`'s X11 backend sets `override_redirect`
-only for no-key or overlay surfaces, and otherwise leaves `_NET_WM_WINDOW_TYPE`
-unset — so a focusable panel is a plain managed window that mutter decorates.
-It offers undecorated *or* focusable, not both. The shim finds our own
-top-level by `_NET_WM_PID` and strips decorations before the window is first
-mapped, demands activation with a source-2 `_NET_ACTIVE_WINDOW` message, and
-cuts the rounded corners with the SHAPE extension.
+---
 
-The corners are cut rather than composited for a measured reason: this
-machine's surface advertises exactly one alpha mode, `Opaque`, so there is no
-alpha to round with. A SHAPE region is 1-bit, so the curve is hard-edged rather
-than antialiased. A Wayland session would composite it properly.
+## Everyday use
 
-## Design
+| Key | What it does |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>Space</kbd> | Open or close the panel |
+| <kbd>↓</kbd> / <kbd>↑</kbd> | Move through results |
+| <kbd>PgDn</kbd> / <kbd>PgUp</kbd> | Jump a whole page |
+| <kbd>Enter</kbd> | Open the selected result |
+| <kbd>Tab</kbd> | Fill the box with the selected name and keep typing |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Show a file in your file manager |
+| <kbd>Ctrl</kbd>+<kbd>Insert</kbd> | Copy — a file's path, or a calculator answer |
+| <kbd>Shift</kbd>+<kbd>Del</kbd> | Move the selected file or folder to the trash |
+| <kbd>Esc</kbd> | Clear what you typed; press again to close |
+| Click anywhere outside | Close |
 
-The panel's visual spec is [`docs/design/panel.html`](docs/design/panel.html) —
-open it in a browser. It renders the proposed and shipping panels side by side
-over a busy backdrop and computes every contrast pair from the live DOM, so the
-numbers are measured rather than asserted.
+**Why copy is <kbd>Ctrl</kbd>+<kbd>Insert</kbd> and not
+<kbd>Ctrl</kbd>+<kbd>C</kbd>:** the search box is a text field and takes every
+letter key for itself, <kbd>Ctrl</kbd>+<kbd>C</kbd> included — it copies the
+text you typed. <kbd>Ctrl</kbd>+<kbd>Insert</kbd> is the long-standing Linux
+copy shortcut and is the one that reaches the launcher.
 
-The architecture and the behaviour each module owes are in
-[`docs/specs/2026-12-31-quick-search-design.md`](docs/specs/2026-12-31-quick-search-design.md).
+Results are grouped under headings — APPLICATIONS, SETTINGS, FOLDERS, FILES — so
+you can see at a glance what kind of thing you're about to open. The part of the
+name that matched what you typed is shown in bold.
 
-## How it compares
+---
 
-[`docs/launcher-feature-matrix.md`](docs/launcher-feature-matrix.md) sets quick
-beside **Vicinae**, **Ulauncher** and **Albert**, feature by feature. A tick in
-the quick column means reachable at runtime today — code that exists but has no
-caller is marked absent, because to a user it is. It is a map of where this
-project stands, including the places it is plainly behind.
+## Personalize it
 
-## Status and limitations
+### The top-bar button
 
-Working, and used daily on the machine it was built on. 153 tests pass, and
-CI builds the whole toolchain from scratch on a clean Ubuntu runner — so the
-install steps above are verified, not just written down.
+After logging back in, a magnifier appears in the top bar. Click it for:
 
-Knowingly unfinished:
+| Menu item | What it does |
+|---|---|
+| **Open** | Opens the panel, same as the shortcut |
+| **Start at login** | Turn automatic startup on or off |
+| **Change shortcut…** | Pick a different key combination |
+| **Quit** / **Start** | Stop or start the launcher |
 
-- **No `$PATH` command search.** `Kind.Command` has a weight, a section label
-  and a launch plan, but nothing constructs one — it exists only in tests.
-- No icons yet for applications or settings panes.
-- No "no results" row, and no inline error when a launch fails.
-- Queries are **sliced but not yet abandoned**: the scan is resumable, but
-  `refresh` still drives every slice to completion, because there is no way to
-  peek the message queue mid-scan.
-- The file index refreshes on a five-minute timer rather than through inotify.
-- Rounded corners are hard-edged; see above.
-- **X11 only.** Wayland needs a different hotkey path and placement story.
+### Changing the shortcut
+
+Click the top-bar button → **Change shortcut…** → press the keys you want.
+<kbd>Backspace</kbd> clears it, <kbd>Esc</kbd> cancels.
+
+This is the same shortcut GNOME Settings shows under **Keyboard → View and
+Customize Shortcuts → Custom Shortcuts**, so you can change it there instead and
+both will agree.
+
+### Searching folders outside your home directory
+
+Create `~/.config/quick/roots` and list one folder per line:
+
+```
+/mnt/work
+/opt/projects
+/media/backup/notes
+```
+
+Restart the launcher to pick them up:
+
+```sh
+systemctl --user restart quick.service
+```
+
+These are indexed and kept live exactly like your home folder.
+
+### Stopping and starting it
+
+```sh
+systemctl --user stop quick.service        # stop until next login
+systemctl --user start quick.service       # start again
+systemctl --user disable quick.service     # don't start at login
+systemctl --user enable quick.service      # do start at login
+```
+
+If it ever crashes it restarts itself within about a second, so the shortcut
+keeps working.
+
+---
+
+## Troubleshooting
+
+**Nothing happens when I press Ctrl+Space.**
+
+Check that it's running:
+
+```sh
+systemctl --user status quick.service
+```
+
+If it isn't, start it with `systemctl --user start quick.service`. If the
+shortcut itself is the problem, something else may have claimed it — set a
+different one through the top-bar button.
+
+**I don't see the top-bar button.**
+
+GNOME only picks up new panel items when it starts. Log out and back in, or
+press <kbd>Alt</kbd>+<kbd>F2</kbd>, type `r`, <kbd>Enter</kbd>.
+
+**A file I just made doesn't come up.**
+
+Hidden files (starting with `.`) and folders like `node_modules`, `venv`,
+`build`, `dist` and `target` are skipped on purpose. Anything else should appear
+immediately — if it doesn't, check the log.
+
+**Something else is wrong.**
+
+```sh
+journalctl --user -u quick.service -b           # what it's been doing
+journalctl --user -u quick.service -b | grep WARN
+```
+
+For more detail, stop the service and run it by hand:
+
+```sh
+systemctl --user stop quick.service
+QUICK_LOG=debug ./quick daemon
+```
+
+Every line is timestamped from startup, and `debug` shows how long each search
+and each panel open took.
+
+**It's using my discrete graphics card / I have no GPU.**
+
+By default it renders on the **CPU**, which measures exactly as fast here for a
+panel of text and works on machines with no usable GPU driver. To use hardware
+instead, set `QUICK_RENDERER=gpu`.
+
+---
+
+## Known limitations
+
+Honest list, not a roadmap:
+
+- **X11 only.** Wayland needs a different approach to global shortcuts and
+  window placement.
+- **No icons** next to applications or settings panes yet — results are text.
+- **No `$PATH` command search.** You can't type `htop` to run a terminal program
+  that has no desktop entry.
+- **No "no results" message** — an empty list just looks empty.
+- **If launching fails, nothing is shown** in the panel; the reason goes to the
+  log instead.
+- **Rounded corners are hard-edged**, not smoothly antialiased. X11 gives us a
+  1-bit window shape to cut them with, and there's no alpha to soften it.
+- Placement assumes **one monitor** at standard scaling.
+
+## Comparison with other launchers
+
+[`docs/launcher-feature-matrix.md`](docs/launcher-feature-matrix.md) puts quick
+side by side with **Vicinae**, **Ulauncher** and **Albert**, feature by feature —
+including the places it's behind. A tick means usable today; code that exists
+but nothing reaches is marked absent, because to you it is.
+
+## For developers
+
+How it's built, why it's structured that way, and how to work on it:
+
+- [`docs/architecture.md`](docs/architecture.md) — the modules and the design decisions
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — building, testing, house style
+- [`docs/design/panel.html`](docs/design/panel.html) — the visual spec, with contrast measured from the live DOM
+
+214 tests pass, and CI builds the whole thing from scratch on a clean Ubuntu
+runner — so the install steps above are verified rather than just written down.
 
 ## Contributing
 
 Bug reports, ideas and patches are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, the house style, and how
-to run the tests. By participating you agree to the
+[CONTRIBUTING.md](CONTRIBUTING.md). By taking part you agree to the
 [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
 [MIT](LICENSE) © 2026 Ch Waleed.
 
-This project links [Blood](https://github.com/anomalyco/blood)'s `ui`, `fuzzy`
-and standard library (MIT) and, at runtime, `libwgpu_native` from
-[wgpu-native](https://github.com/gfx-rs/wgpu-native) (MIT or Apache-2.0) and
-system libraries `libxcb`, `xkbcommon`, FreeType, HarfBuzz and Fontconfig.
-Their licenses are their own and are not restated here.
+Links [Blood](https://github.com/anomalyco/blood)'s `ui`, `fuzzy`, `watch` and
+standard library (MIT), and at runtime `libwgpu_native` from
+[wgpu-native](https://github.com/gfx-rs/wgpu-native) (MIT or Apache-2.0) plus
+the system libraries `libxcb`, `xkbcommon`, FreeType, HarfBuzz and Fontconfig.
