@@ -129,6 +129,10 @@ struct State {
     /// be replaced by popping exactly that many rather than rebuilding a
     /// 300k-entry catalog on every copy.
     clip_count: u64 = 0u64
+    /// A watch event said the tree changed in a way one pass cannot repair —
+    /// too many events to apply one by one, or a kernel overflow — so the
+    /// index needs a full re-walk. Acted on like `restat`: only while hidden.
+    rewalk: bool = false
     /// Set by `update`, acted on by the daemon loop, which owns X11.
     copy_text: str = ""
     trash: bool = false
@@ -786,6 +790,117 @@ fn refresh_clips(mut s: State) {
     s.last_hits = []
 }
 
+/// Most entries a single new directory may contribute before the daemon gives
+/// up and asks for a full re-walk instead.
+///
+/// A folder you just made holds a handful of things; one holding thousands is
+/// an unpack or a restore, and replaying that one path at a time costs more
+/// than the ~90 ms walk that also catches whatever else that operation did.
+priv const MAX_NEW_DIR: u64 = 2000u64
+
+/// Indexes everything inside a directory that has just appeared.
+///
+/// Returns how many entries were added, or sets `rewalk` and returns 0 when
+/// the subtree is too big to absorb incrementally.
+priv fn absorb_new_dir(mut s: State, path: str) -> u64 needs { std.sys.Fs } {
+    let room = if MAX_FILES > s.items.len() { MAX_FILES - s.items.len() } else { 0u64 }
+    if room == 0u64 { return 0u64 }
+    let budget = if room < MAX_NEW_DIR { room } else { MAX_NEW_DIR }
+    let roots: Vec<str> = [path.clone()]
+    let found = quick.files.scan_roots(roots.view_of(), budget)
+    if found.len() >= budget {
+        // Hit the ceiling, so the subtree is bigger than this is for and what
+        // we did collect is an arbitrary prefix of it. Take none of it and let
+        // the walk do the job properly.
+        s.rewalk = true
+        return 0u64
+    }
+    let added: u64 = 0u64
+    let i: u64 = 0u64
+    while i < found.len() {
+        let it = found[i].clone()
+        i += 1u64
+        // `scan_roots` lists the root's contents and the root itself is
+        // already in, so skip anything we have.
+        if quick.live.find_action(s.items.view_of(), it.action) != std.u64.MAX { continue }
+        let at = s.items.len() - s.clip_count
+        let _ = try { s.items.insert(at, move it)? } catch { std.NotFound { .. } => continue }
+        added += 1u64
+    }
+    added
+}
+
+/// Applies one batch of filesystem changes to the live index.
+///
+/// Files are inserted BEFORE the clipboard block rather than appended, because
+/// `refresh_clips` removes clips by popping exactly `clip_count` items off the
+/// end. A file appended after them would be popped as though it were a clip on
+/// the next copy, quietly deleting a real entry from the index.
+///
+/// Returns how many entries were added or removed, for the log.
+fn apply_changes(mut s: State, batch: [watch.Event]) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let changed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < batch.len() {
+        let ev = batch[i]
+        let path = ev.path.clone()
+        i += 1u64
+        match ev.kind {
+            .Update => ()
+            .Create => {
+                // `is_dir` is not carried on the event, so ask the filesystem.
+                // A path that has already gone again by the time we look is
+                // simply not added, which is the right answer anyway.
+                let is_dir = quick.files.is_dir(path.clone())
+                if !quick.live.indexable(path.clone(), is_dir) { continue }
+                if s.items.len() >= MAX_FILES { continue }
+                // Already there: a create for a path we know about is a
+                // coalesced create-then-modify, not a second copy of the file.
+                if quick.live.find_action(s.items.view_of(), path.clone()) != std.u64.MAX { continue }
+                let kind: quick.catalog.Kind = if is_dir { .Folder } else { .File }
+                let name = quick.live.base_name(path.clone())
+                if name.is_empty() { continue }
+                let item = quick.catalog.Item.new(kind, move name, "", path.clone(), "")
+                let at = s.items.len() - s.clip_count
+                let _ = try { s.items.insert(at, move item)? } catch { std.NotFound { .. } => continue }
+                changed += 1u64
+
+                // A new DIRECTORY has to be walked, not just recorded.
+                //
+                // This is the inotify race every watcher has to answer: the
+                // kernel tells us a directory appeared, but anything created
+                // inside it between the `mkdir` and the watch being added is
+                // never reported, because there was nothing watching yet.
+                // Measured before this existed: `mkdir d && echo x > d/f` left
+                // `f` unfindable until the next full re-walk, and
+                // `mkdir -p a/b/c` lost everything below `a`.
+                //
+                // Walking the new subtree closes it — and it is bounded, since
+                // a directory that has just come into existence is almost
+                // always small. One that is not (an unpacked archive, a
+                // restored backup) blows the budget and falls through to the
+                // full re-walk, which is the right answer at that size.
+                if is_dir { changed += absorb_new_dir(mut s, path.clone()) }
+            }
+            .Delete => {
+                let at = quick.live.find_action(s.items.view_of(), path.clone())
+                // Only ever remove from the file region. An application or a
+                // settings pane is not ours to drop on a filesystem event, and
+                // `app_count` is the boundary that says so.
+                if at == std.u64.MAX || at < s.app_count { continue }
+                let _ = try { s.items.remove(at)? } catch { std.NotFound { .. } => continue }
+                changed += 1u64
+            }
+        }
+    }
+    if changed > 0u64 {
+        // The indices the narrowing cache holds now point at different items.
+        s.last_query = ""
+        s.last_hits = []
+    }
+    changed
+}
+
 /// Puts the selected result on the clipboard.
 ///
 /// The daemon holds the X11 selection itself rather than shelling out to
@@ -911,7 +1026,7 @@ fn place(wid: u64, lg: quick.log.Log) needs { quick.X11, std.sys.Stdio, std.sys.
 /// Runs the resident daemon: builds the index, opens the hidden panel, and
 /// toggles it on SIGUSR1.
 fn run_daemon() -> u8
-    needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, quick.X11 }
+    needs { ui.WindowHost, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, quick.X11 }
     fails { std.sys.IoError }
 {
     let watcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
@@ -937,6 +1052,44 @@ fn run_daemon() -> u8
     apply_boosts(mut state.items, state.frec, state.now_ns)
     state.log.debug("boosts: applied to ${state.items.len()} items in ${quick.log.since_ms(t_boost)}ms")
     state.log.info("ready: ${state.app_count} applications, ${state.items.len() - state.app_count} paths, ${state.frec.len()} remembered")
+
+    // The live file index. Opened after the first walk, so the watcher only
+    // ever reports changes made SINCE the index was built — anything earlier
+    // is already in it.
+    //
+    // `Watch` is linear, so it is closed on every path out of this function,
+    // including the failure ones. A failure to open is not fatal: the index
+    // simply falls back to the periodic re-walk it had before, which is worse
+    // but not broken, and the reason is logged rather than swallowed.
+    let cfg = watch.Config.new()
+    // Match the walk's own pruning, so the kernel never wakes us for a path
+    // the index would refuse anyway. `quick.live.indexable` re-checks per
+    // path; this is the cheap half, done once in the kernel.
+    cfg.ignore = ["node_modules", "__pycache__", "venv", "target", "build", "dist", "vendor", "snap", ".*"]
+    let fswatch = try { watch.Watch.open(move cfg)? } catch {
+        // `inotify_init` fails when the per-user instance limit is reached
+        // (1024 by default). That is not a reason to have no launcher: the
+        // index keeps working, it just goes back to noticing new files on the
+        // periodic re-walk instead of at once.
+        std.sys.IoError { .. } => {
+            state.log.error("watch: could not start the file watcher; new files will only appear on the periodic re-walk")
+            std.sys.SignalWatcher.close(move watcher)?
+            return 1u8
+        }
+    }
+    defer watch.Watch.close(move fswatch)
+    let watch_roots: u64 = 0u64
+    if fswatch.attach(std.sys.Env.var("HOME") ?? "") is .Some(_) { watch_roots += 1u64 }
+    let extra_roots = quick.files.extra_roots()
+    let ri: u64 = 0u64
+    while ri < extra_roots.len() {
+        if fswatch.attach(extra_roots[ri].clone()) is .Some(_) { watch_roots += 1u64 }
+        ri += 1u64
+    }
+    state.log.info("watch: ${watch_roots} roots, ${fswatch.count()} kernel watches, ${fswatch.watch_errors()} errors")
+    // Reused every turn so draining the queue does not allocate a Vec per poll.
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -1004,11 +1157,16 @@ fn run_daemon() -> u8
 
         // The home walk takes seconds, so it only runs while the panel is
         // hidden; a stale result list is far better than a frozen panel.
-        if state.restat {
-            state.restat = false
+        if state.restat || state.rewalk {
             if state.visible {
-                state.log.debug("restat: skipped, the panel is open")
+                // Deferred, NOT dropped. A periodic restat can be skipped
+                // safely — another is along in five minutes — but a rewalk is
+                // a repair for events the kernel already threw away, so
+                // discarding it would leave the index permanently wrong.
+                state.log.debug("restat: deferred, the panel is open")
             } else {
+                state.restat = false
+                state.rewalk = false
                 // Synchronous and unpreemptible: `r.next` is not called again
                 // until this returns, so a Ctrl+Space arriving now waits for
                 // the whole walk. The signal is queued, not lost.
@@ -1019,6 +1177,40 @@ fn run_daemon() -> u8
                 state.log.info("restat: rebuilt the index in ${ms}ms")
                 if ms >= 250i64 {
                     state.log.warn("restat: blocked the daemon for ${ms}ms; a keypress in that window waits for it")
+                }
+            }
+        }
+
+        // Drain the filesystem watcher every turn.
+        //
+        // `wait_ms: 0` is one nonblocking pump, so an idle daemon pays a
+        // syscall that returns nothing — the loop is already awake for its own
+        // reasons. The index is therefore current by the time anything is
+        // drawn, which is the whole point: copy a file, press Ctrl+Space,
+        // find it.
+        events.clear()
+        let got = try { fswatch.next_batch(mut events, 0u64)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let dropped = fswatch.take_overflow(mut overflows)
+        if dropped > 0u64 {
+            // The kernel dropped events, so the index cannot be repaired from
+            // what we were told; only a full walk can. Never replayable.
+            overflows.clear()
+            state.rewalk = true
+            state.log.warn("watch: kernel queue overflowed; the index needs a full re-walk")
+        }
+        if got > 0u64 {
+            if got > quick.live.MAX_INCREMENTAL {
+                // A burst this size is cheaper and more accurate to repair
+                // with one walk than to replay one path at a time.
+                state.rewalk = true
+                state.log.debug("watch: ${got} changes, over the ${quick.live.MAX_INCREMENTAL} incremental limit; queuing a re-walk")
+            } else {
+                let t0 = std.time.wall_ns()
+                let n = apply_changes(mut state, events.view_of())
+                if n > 0u64 {
+                    state.log.debug("watch: applied ${n} of ${got} changes in ${quick.log.since_us(t0)}us, index now ${state.items.len()}")
                 }
             }
         }
@@ -1188,7 +1380,7 @@ pub fn main() -> u8 {
                     std.sys.Env.var("HOME") ?? "",
                     std.sys.Env.var("XDG_DATA_HOME") ?? "",
                 )
-                provide { ui.WindowHost, std.sys.Signals.Live, quick.X11 } {
+                provide { ui.WindowHost, std.sys.Signals.Live, std.os.Libc, quick.X11 } {
                     write_pid()
                     std.sys.Stdio.eprintln("quick: ${why}")
                     try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }

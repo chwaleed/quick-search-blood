@@ -105,6 +105,32 @@ view nodes and `ui` already shapes all text on the CPU. What it buys is that it
 works with no GPU and that a software device cannot be lost — which is the
 daemon's one observed crash. `gpu` opts back into hardware.
 
+## The live file index
+
+A file you copy is findable immediately, not after the next re-walk. `quick.live`
+applies `pkg/watch` (inotify) events to the in-memory index every daemon turn.
+
+Three things this has to get right, each verified end to end:
+
+1. **A new directory must be WALKED, not just recorded.** inotify reports the
+   `mkdir`, but anything created inside before the watch is added is never
+   reported — there was nothing watching yet. Measured without the walk:
+   `mkdir d && echo x > d/f` left `f` unfindable, and `mkdir -p a/b/c` lost
+   everything under `a`. `absorb_new_dir` closes that race.
+2. **New entries go BEFORE the clipboard block**, not at the end.
+   `refresh_clips` removes clips by popping exactly `clip_count` off the tail,
+   so a file appended after them is popped as a clip on the next copy.
+3. **A big burst falls back to a full walk.** Over `MAX_INCREMENTAL` events, or
+   a kernel overflow, or a single new directory over `MAX_NEW_DIR`: replaying
+   those one path at a time costs more than the ~90 ms walk, and the walk also
+   catches whatever the coalescer merged away. A queued re-walk is *deferred*
+   while the panel is open, never dropped — unlike the periodic restat, which
+   can be skipped because another is along in five minutes.
+
+Coverage on this machine: **8,125 kernel watches against 8,131 indexable
+directories**, with `fs.inotify.max_user_watches` at 524,288 — about 1.5% of
+the budget. Idle cost is ~10 ms of CPU per 10 s (one nonblocking pump per turn).
+
 ## Top-bar button (GNOME Shell extension)
 
 `extension/` is a GNOME Shell extension, installed by `quick install` into

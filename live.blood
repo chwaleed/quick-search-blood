@@ -1,0 +1,112 @@
+/// Keeps the file index current while the daemon runs.
+///
+/// Without this, a file you just copied is not findable until the next
+/// periodic re-walk — up to five minutes, and only while the panel is hidden.
+/// "Save a file, then search for it" is the single most common thing a
+/// launcher is asked to do immediately after a change, so a five-minute window
+/// where the answer is wrong is the wrong trade.
+///
+/// Re-walking more often is not the fix: a full walk of this `$HOME` costs
+/// ~90 ms and blocks the daemon for the whole of it, so a ten-second timer
+/// would spend 1% of a core answering a question whose answer is almost always
+/// "nothing changed". `pkg/watch` asks the kernel instead — `inotify` on
+/// Linux — so the cost is zero when nothing happens and the latency is the
+/// poll interval when something does.
+///
+/// Watch budget is not a concern here: this `$HOME` has ~28,800 directories
+/// against a `fs.inotify.max_user_watches` of 524,288, so about 5%. The
+/// watcher reports overflow if the kernel ever does drop events, and an
+/// overflow forces a full re-walk rather than leaving the index quietly wrong.
+namespace quick.live
+
+/// Events applied one-by-one before falling back to a full re-walk.
+///
+/// Incremental updates are O(1) for a create and O(n) for a delete (it has to
+/// find the path), so a handful of them beat a 90 ms walk comfortably. A big
+/// burst — unpacking an archive, `git checkout` of a large branch, deleting a
+/// source tree — does not: at that point the walk is both cheaper and more
+/// accurate, since it also catches whatever the coalescer merged away.
+pub const MAX_INCREMENTAL: u64 = 256u64
+
+/// Whether a path is one the index would have walked to.
+///
+/// The same rule `files.scan_home` applies, checked per path component, so a
+/// file that appears inside `node_modules` or under a dotted directory is
+/// rejected exactly as the walk would have rejected it. Without the per-
+/// component check, `~/p/.git/index` would be indexed on a create event while
+/// being invisible to the walk — and the two would disagree permanently.
+pub fn indexable(path: str, is_dir: bool) -> bool {
+    if path.is_empty() { return false }
+    let parts = path.split("/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let name = parts[i]
+        let last = i + 1u64 == parts.len()
+        i += 1u64
+        if name.is_empty() { continue }
+        // Every component except the last is necessarily a directory; the last
+        // one is whatever the event said it was.
+        if quick.files.should_skip(name, if last { is_dir } else { true }) { return false }
+    }
+    true
+}
+
+/// The name a path ends with, which is what the index stores as the title.
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    ""
+}
+
+/// Position of the item whose `action` is `path`, or `std.u64.MAX`.
+pub fn find_action(items: [quick.catalog.Item], path: str) -> u64 {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].action == path { return i }
+        i += 1u64
+    }
+    std.u64.MAX
+}
+
+test "a path under an excluded or dotted directory is never indexed" {
+    assert indexable("/home/u/notes.md", false)
+    assert indexable("/home/u/Projects", true)
+    // The walk prunes these, so the watcher must too or the two disagree.
+    assert !indexable("/home/u/p/node_modules/left-pad/index.js", false)
+    assert !indexable("/home/u/p/.git/index", false)
+    assert !indexable("/home/u/.cache/thumb.png", false)
+    assert !indexable("/home/u/p/target/debug/app", false)
+    // A dotted FILE is skipped as well, wherever it sits.
+    assert !indexable("/home/u/.bashrc", false)
+    assert !indexable("", false)
+}
+
+test "an excluded name only prunes when it is a directory" {
+    // `build` the directory is generated output; `build` the file someone
+    // wrote is a perfectly good search hit.
+    assert indexable("/home/u/build", false)
+    assert !indexable("/home/u/build", true)
+    // But once it is a parent component it is a directory by definition.
+    assert !indexable("/home/u/build/out.o", false)
+}
+
+test "the base name is what the row is titled" {
+    assert base_name("/home/u/notes.md") == "notes.md"
+    assert base_name("/home/u/Projects") == "Projects"
+    // A trailing slash must not yield an empty title.
+    assert base_name("/home/u/Projects/") == "Projects"
+    assert base_name("/") == ""
+    assert base_name("") == ""
+}
+
+test "an item is found by the path it acts on" {
+    let items: Vec<quick.catalog.Item> = []
+    items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/u/notes.md", ""))
+    assert find_action(items.view_of(), "/home/u/notes.md") == 1u64
+    assert find_action(items.view_of(), "/home/u/missing.md") == std.u64.MAX
+}

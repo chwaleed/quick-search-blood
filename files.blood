@@ -16,6 +16,16 @@ priv fn is_excluded_dir(name: str) -> bool {
     }
 }
 
+/// Whether `path` is a directory right now.
+///
+/// A filesystem change event carries no kind, so the live index has to ask.
+/// A path that has already gone again by the time we look answers `false`,
+/// which costs nothing: a vanished path is not indexed either way.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
 /// Whether the walk drops this entry. A skipped directory is not descended
 /// into either, so one name prunes a whole subtree.
 pub fn should_skip(name: str, is_dir: bool) -> bool {
