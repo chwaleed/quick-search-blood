@@ -154,7 +154,7 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | User quicklinks with `{query}` | ✓ | ✓ | ✓ (websearch table) | – | |
 | Custom search engines | ✓ | ✓ | ✓ (11 defaults, editable) | – | Google is hard-coded in `exec.plan`. |
 | Per-extension typed preferences | ✓ | ✓ | ✓ (embedded config widget) | – | |
-| Config file | ✓ (`settings.json`, JSONC, imports) | ✓ | ✓ (XDG paths) | – | quick's only tunables are `$TERMINAL`, `$LANG`, XDG vars and `QUICK_TRACE`. |
+| Config file | ✓ (`settings.json`, JSONC, imports) | ✓ | ✓ (XDG paths) | – | quick's only tunables are `$TERMINAL`, `$LANG`, XDG vars, `~/.config/quick/roots`, and the `QUICK_LOG` / `QUICK_NO_ROUND` env vars. |
 | Declarative packaging (Nix/HM module) | ✓ | – | ✓ (nixpkgs) | – | |
 | Dead/declared-unused deps | – | – | – | ✓ *(liability)* | `fuzzy` is declared in `package.blood` and never imported; `rank.blood`'s header explains why it was avoided. |
 
@@ -175,7 +175,7 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Single-instance enforcement | ✓ | ✓ | ✓ (local socket) | – | quick's pidfile is overwritten; nothing stops a second daemon. |
 | Daemon liveness verification | ✓ | ✓ | ✓ | ✓ | `toggle` checks `/proc/<pid>/comm == "quick"` before signalling. |
 | Desktop notifications | ✓ | – | ✓ (vendored QNotification) | – | |
-| Diagnostics / env report | ✓ | ✓ (logs) | ✓ (`albert report`, scoped logging) | *partial* | `QUICK_TRACE=1` traces focus and signals to stderr. |
+| Diagnostics / env report | ✓ | ✓ (logs) | ✓ (`albert report`, scoped logging) | ✓ (logs) | `QUICK_LOG=error..trace` to stderr, captured by journald; every line stamped `+SECONDS.mmm` since start, with per-phase and per-keystroke timings at `debug`. No env report. |
 | Telemetry | opt-**out** | – | opt-**in** | – | quick sends nothing and has no network code. |
 | Distro packaging | ✓ (AUR, COPR, Nix, Gentoo, AppImage, brew, MSI) | ✓ (deb/PPA, rpm, AUR) | ✓ (OBS for 6 distros, AUR, brew, nixpkgs) | – | Build from source, and only with `BLOOD_CC` set, or `ui` silently stubs the renderer. |
 

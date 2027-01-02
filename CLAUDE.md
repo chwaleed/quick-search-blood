@@ -27,17 +27,64 @@ The `ui` package compiles C that uses `#embed`, a **C23** directive. Clang 18
 does not implement it — **Clang 19+ is required** or the build dies with
 `invalid preprocessing directive` in `shaders_wgsl.h`.
 
-`ui` also needs `wgpu-native` v29, which is not in any distro repo. It is
-unpacked at `~/.local/wgpu-native` and reached through a wrapper that Blood
-invokes in place of clang:
+`ui` also needs `wgpu-native` v29, which is not in any distro repo. It must be
+installed under **`/usr/local`**, not `~/.local`: Blood sandboxes every include
+path to the package root, and a header under `$HOME` is refused with
 
-```sh
-BLOOD_CC="$HOME/.local/bin/wgpu-clang" blood build quick.main -o quick
+```
+refused external package `ui` ... is outside package root ...: errno 1
 ```
 
-The wrapper adds `-DUI_LINUX_HAS_WGPU=1`, the include and lib paths, and an
-rpath so the binary finds `libwgpu_native.so` at runtime. Without `BLOOD_CC`,
+So the wrapper Blood invokes in place of clang is:
+
+```sh
+#!/bin/sh
+exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib \
+  -Wl,-rpath,/usr/local/lib "$@"
+```
+
+```sh
+BLOOD_CC=/path/to/wgpu-clang blood build quick.main -o quick
+```
+
+`~/.local/bin/wgpu-clang` still exists on this machine and still points at
+`~/.local/wgpu-native`; it is **stale and fails**. Without `BLOOD_CC` at all,
 `ui` silently builds a stub renderer and `ui.run` returns `2` at runtime.
+
+## The GPU this actually runs on
+
+A hybrid laptop: Intel TigerLake-H UHD **and** an NVIDIA RTX 2050, and the
+active renderer is the **NVIDIA** one (`glxinfo -B` → `NVIDIA GeForce RTX
+2050`, driver 595.99.02). Earlier notes here said "Intel/Mesa box" and that is
+wrong — it matters, because the daemon's one observed crash is a wgpu
+`Parent device is lost` abort, and NVIDIA's X11 Vulkan WSI is where reshaping
+a window under a live swapchain produces exactly that.
+
+## Logging
+
+`QUICK_LOG=error|warn|info|debug|trace` (default `info`). Output goes to stderr
+only — the daemon is started from `~/.config/autostart/quick.desktop`, so
+systemd captures it:
+
+```sh
+journalctl --user -t quick -b -f        # follow this boot
+journalctl --user -t quick -b | grep WARN
+```
+
+Every line carries `+SECONDS.mmm` since daemon start, because elapsed time is
+the one thing the journal cannot add. Levels: `info` is lifecycle (startup,
+index totals, open, launch, dismiss), `debug` adds per-keystroke and per-phase
+timings, `trace` adds each X11 call.
+
+Timings are reported where the work happens, never around a whole daemon turn:
+`r.next` blocks in `poll(2)` waiting for input, so timing a turn reports an
+idle daemon as a slow one. `SLOW_WORK_MS` (16 ms, one frame) gates the warnings
+on real work; keystrokes are measured in **microseconds** because a narrowing
+keystroke lands under 1 ms and whole-ms timing reports every one as `0ms`.
+
+`QUICK_NO_ROUND=1` disables the X11 SHAPE rounded corners. It exists to test
+whether the `Parent device is lost` abort goes away without them; see the GPU
+note above.
 
 ## Commands
 

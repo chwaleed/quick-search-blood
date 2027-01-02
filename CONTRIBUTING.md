@@ -108,6 +108,21 @@ No `Co-Authored-By` trailers.
 ## Reporting bugs
 
 Include your GNOME and session type (`echo $XDG_SESSION_TYPE`), whether the
-daemon is running (`pgrep -x quick`), and anything on stderr — run
-`./quick daemon` in a terminal to see it. `QUICK_TRACE=1` adds show/hide and
-focus tracing, which is usually what is needed for a hotkey or focus report.
+daemon is running (`pgrep -x quick`), and the log.
+
+The daemon logs to stderr, which systemd captures when it is started from the
+autostart entry:
+
+```sh
+journalctl --user -t quick -b          # this boot
+QUICK_LOG=debug ./quick daemon         # or run it yourself, verbosely
+```
+
+`QUICK_LOG` takes `error`, `warn`, `info` (the default), `debug` or `trace`.
+`debug` adds per-keystroke and per-phase timings and is what a "feels slow"
+report needs; `trace` adds every X11 call and is what a hotkey or focus report
+needs. Each line carries `+SECONDS.mmm` since the daemon started.
+
+**If the panel stopped appearing entirely**, the daemon has probably died —
+`quick toggle` will say so. A journal that ends without `daemon exiting
+cleanly` ended in a crash, and the lines just before it are the ones to send.

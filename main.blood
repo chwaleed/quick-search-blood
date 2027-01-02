@@ -130,7 +130,23 @@ struct State {
     copy_text: str = ""
     trash: bool = false
     poll_clip: bool = false
+    /// Verbosity and the startup instant, so any function holding `State` can
+    /// log without re-reading the environment. See `quick.log`.
+    log: quick.log.Log = quick.log.Log {}
 }
+
+/// Work slower than this is reported at `WARN` with its context.
+///
+/// One frame at 60 Hz. Applied to spans that are pure work — opening the panel,
+/// rebuilding the index — and never to a whole daemon turn: `r.next` blocks in
+/// `poll(2)` waiting for input, so a turn's wall time is mostly idle waiting
+/// and timing it reports a quiet daemon as a slow one.
+priv const SLOW_WORK_MS: i64 = 16i64
+
+/// A keystroke slower than this is reported at `WARN`. 8 ms is the budget the
+/// design sets for keystroke-to-frame, so this is that budget, in the unit the
+/// keystroke path is actually measured in.
+priv const SLOW_KEYSTROKE_US: i64 = 8000i64
 
 /// Updates the window height for the current rows, growing but never shrinking
 /// until the query is cleared or the panel hides.
@@ -499,7 +515,7 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Delete, ui.Mods { shift: true }, .Trash)
 }
 
-fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio, std.sys.Clock } {
     match move msg {
         // Showing is decided by the daemon loop, which owns the watcher; all
         // this does is put the caret back in the field.
@@ -510,7 +526,17 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Woke => cmds.focus(quick.panel.field_id())
         .Query { text } => {
             s.query = move text
+            // The keystroke path, timed where it actually runs. Microseconds,
+            // because a narrowing keystroke on a warm index lands well under a
+            // millisecond and whole-ms timing would report every one as "0ms".
+            let t0 = std.time.wall_ns()
+            let narrowed = quick.rank.is_append(s.last_query, s.query.trim())
             refresh(mut s)
+            let us = quick.log.since_us(t0)
+            s.log.debug("keystroke: ${s.query.len()}ch -> ${s.rows.len()} rows in ${us}us (${if narrowed { "narrowed" } else { "full scan" }} over ${s.items.len()} items)")
+            if us >= SLOW_KEYSTROKE_US {
+                s.log.warn("slow keystroke: ${us}us for ${s.query.len()}ch over ${s.items.len()} items")
+            }
         }
         .Pick { index } => {
             // A click carries a row index from the frame that was on screen;
@@ -623,8 +649,17 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
 ///
 /// Applications are kept at the FRONT, so `rescan_apps` can replace them
 /// without touching the 64k paths behind them.
-fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let t_all = std.time.wall_ns()
+    // `build_index` replaces `s.items` wholesale, so any clipboard entries that
+    // were living at the tail are gone with it. Without this the next
+    // `refresh_clips` pops `clip_count` REAL indexed paths off the end of the
+    // catalog, silently shrinking the index every time a restat is followed by
+    // a copy.
+    s.clip_count = 0u64
+    let t_apps = std.time.wall_ns()
     s.items = quick.apps.scan()
+    s.log.debug("index: apps.scan ${s.items.len()} entries in ${quick.log.since_ms(t_apps)}ms")
     // Lock, suspend, log out, restart, power off. They ride along with the
     // applications so `rescan_apps` replaces them too, and every one is
     // `guarded` so a loose match cannot reach them.
@@ -639,12 +674,21 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     // the daemon. It runs at login and then only while the panel is hidden, so
     // nobody is waiting on it; move it to a std.tasks scope if that changes.
     let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return }
+    if home.is_empty() {
+        s.log.warn("index: HOME is unset; no files or folders will be searchable")
+        return
+    }
+    let t_files = std.time.wall_ns()
     let files = quick.files.scan_home(home, MAX_FILES) ?? []
+    let walked = files.len()
     let fi: u64 = 0u64
     while fi < files.len() {
         s.items.push(files[fi].clone())
         fi += 1u64
+    }
+    s.log.debug("index: files.scan_home ${walked} paths in ${quick.log.since_ms(t_files)}ms")
+    if walked >= MAX_FILES {
+        s.log.warn("index: hit the ${MAX_FILES} path cap; deeper paths are not searchable")
     }
 
     // Anything listed in ~/.config/quick/roots: a second drive, /opt, a work
@@ -653,14 +697,20 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     let used = s.items.len()
     let left = if MAX_FILES > used { MAX_FILES - used } else { 0u64 }
     if left > 0u64 {
+        let t_extra = std.time.wall_ns()
         let roots = quick.files.extra_roots()
         let extra = quick.files.scan_roots(roots.view_of(), left)
+        let got = extra.len()
         let xi: u64 = 0u64
         while xi < extra.len() {
             s.items.push(extra[xi].clone())
             xi += 1u64
         }
+        if roots.len() > 0u64 {
+            s.log.debug("index: ${roots.len()} extra roots gave ${got} paths in ${quick.log.since_ms(t_extra)}ms")
+        }
     }
+    s.log.info("index: ${s.app_count} apps + ${s.items.len() - s.app_count} paths = ${s.items.len()} items in ${quick.log.since_ms(t_all)}ms")
 }
 
 /// Replaces just the application entries, keeping the file index intact.
@@ -668,9 +718,13 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs } {
 /// This runs on every open because it costs milliseconds for ~111 entries,
 /// and installing something and not finding it is the sharpest version of the
 /// "index is stale" complaint.
-fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let t0 = std.time.wall_ns()
     let fresh = quick.apps.scan()
-    if fresh.len() == 0u64 { return }
+    if fresh.len() == 0u64 {
+        s.log.warn("rescan: apps.scan returned nothing; keeping the previous ${s.app_count} entries")
+        return
+    }
     // Session actions are part of the application block; rebuilding without
     // them would quietly drop them on the first panel open.
     let sys = quick.apps.system_items()
@@ -692,6 +746,11 @@ fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.items.push(tail[j].clone())
         j += 1u64
     }
+    // The dominant cost of opening the panel, and the reason it is logged with
+    // the tail size: this clones every non-application item out and then back
+    // in, so the number below grows with the file index, not with the apps it
+    // is actually refreshing.
+    s.log.debug("rescan: ${s.app_count} apps, recopied ${tail.len()} tail items in ${quick.log.since_ms(t0)}ms")
 }
 
 /// Replaces the clipboard entries at the end of the catalog.
@@ -716,6 +775,12 @@ fn refresh_clips(mut s: State) {
         s.clip_count += 1u64
         i += 1u64
     }
+    // The clip block just moved, so cached candidate indices into it now point
+    // at different items. The 2-second poll can fire while the panel is open
+    // with a live query, and the next keystroke would narrow over stale
+    // indices; dropping the cache costs one full rescan instead.
+    s.last_query = ""
+    s.last_hits = []
 }
 
 /// Puts the selected result on the clipboard.
@@ -723,13 +788,15 @@ fn refresh_clips(mut s: State) {
 /// The daemon holds the X11 selection itself rather than shelling out to
 /// xclip: on X11 a copy is not a call but a commitment, since every paste is
 /// a round trip to whoever owns the selection.
-fn do_copy(mut s: State) needs { quick.X11, std.sys.Stdio } {
+fn do_copy(mut s: State) needs { quick.X11, std.sys.Stdio, std.sys.Clock } {
     let text = s.copy_text.clone()
     s.copy_text = ""
     if text.is_empty() { return }
     let bytes = std.bytes.of_str(text)
     if quick.X11.clipboard_set(bytes.view_of()) != 1u64 {
-        std.sys.Stdio.eprintln("quick: could not take the clipboard selection")
+        s.log.error("copy: could not take the CLIPBOARD selection; nothing was copied")
+    } else {
+        s.log.info("copy: took the CLIPBOARD selection, ${bytes.len()} bytes")
     }
 }
 
@@ -738,28 +805,41 @@ fn do_copy(mut s: State) needs { quick.X11, std.sys.Stdio } {
 /// Only files and folders: there is no sense in which an application entry or
 /// a settings pane can be trashed, and silently doing nothing is better than
 /// guessing.
-fn do_trash(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+fn do_trash(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     if s.selected >= s.rows.len() { return }
     let kind = s.rows[s.selected].kind
-    if !(kind is .File) && !(kind is .Folder) { return }
+    if !(kind is .File) && !(kind is .Folder) {
+        s.log.debug("trash: ignored, a ${kind} row has nothing to trash")
+        return
+    }
     let ix = s.picks[s.selected]
     if ix == SYNTHETIC || ix >= s.items.len() { return }
     let path = s.items[ix].action.clone()
     let why = try { quick.exec.run_argv(quick.exec.trash_argv(path.clone()).view_of(), "")? } catch {
         std.sys.IoError { .. } => "could not run gio"
     }
-    if !why.is_empty() { std.sys.Stdio.eprintln("quick: could not trash ${path}: ${why}") }
+    if why.is_empty() {
+        s.log.info("trash: moved ${path} to the trash")
+    } else {
+        s.log.error("trash: could not trash ${path}: ${why}")
+    }
 }
 
 /// Collects whatever another application has copied since the last poll.
-fn poll_clipboard(mut s: State) needs { quick.X11, std.sys.Clock } {
+fn poll_clipboard(mut s: State) needs { quick.X11, std.sys.Clock, std.sys.Stdio } {
     let buf: [u8; 4096] = [0u8; 4096]
     let n = quick.X11.clipboard_take(mut buf)
     if n > 0u64 {
         let text = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
-        if !text.is_empty() {
+        if text.is_empty() {
+            // `clipboard_take` clamps to the buffer, so a value longer than
+            // 4096 bytes arrives cut — possibly mid-character, which is what
+            // makes the decode fail. The clip is dropped either way.
+            s.log.warn("clip: dropped ${n} bytes that did not decode as UTF-8 (truncated at the 4096-byte buffer?)")
+        } else {
             s.clips.push(text, std.time.wall_ns())
             refresh_clips(mut s)
+            s.log.debug("clip: captured ${n} bytes, history now ${s.clip_count}")
         }
     }
     // Ask again so the next poll has an answer waiting.
@@ -769,10 +849,13 @@ fn poll_clipboard(mut s: State) needs { quick.X11, std.sys.Clock } {
 /// Opens the folder containing the selected result, the way Cmd+Enter does in
 /// Spotlight. Only a file or folder has a container; everything else is a no-op
 /// rather than a surprise.
-fn reveal(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+fn reveal(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     if s.selected >= s.rows.len() { return }
     let kind = s.rows[s.selected].kind
-    if !(kind is .File) && !(kind is .Folder) { return }
+    if !(kind is .File) && !(kind is .Folder) {
+        s.log.debug("reveal: ignored, a ${kind} row has no containing folder")
+        return
+    }
     let ix = s.picks[s.selected]
     if ix == SYNTHETIC || ix >= s.items.len() { return }
     let path = s.items[ix].action.clone()
@@ -781,31 +864,45 @@ fn reveal(s: State) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let why = try { quick.exec.run_argv(quick.exec.reveal_argv(path.clone()).view_of(), "")? } catch {
         std.sys.IoError { .. } => "could not call the file manager"
     }
-    if why.is_empty() { return }
+    if why.is_empty() {
+        s.log.info("reveal: selected ${path} in the file manager")
+        return
+    }
     // Not every desktop implements FileManager1, so fall back to opening the
     // containing folder rather than doing nothing.
+    s.log.debug("reveal: FileManager1 failed (${why}); falling back to the containing folder")
     let parent = std.path.parent(path) ?? ""
     if parent.is_empty() {
-        std.sys.Stdio.eprintln("quick: could not reveal ${path}: ${why}")
+        s.log.error("reveal: could not reveal ${path}: ${why}")
         return
     }
     let folder = quick.catalog.Item.new(.Folder, "parent", "", parent.clone(), "")
     try { quick.exec.launch(folder)? } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not open ${parent}")
+        std.sys.IoError { .. } => s.log.error("reveal: could not open ${parent}")
     }
 }
 
 /// Centers the panel horizontally and puts its top edge at 22% of screen
 /// height, the proportion Spotlight uses, then raises and focuses it.
-fn place(wid: u64) needs { quick.X11 } {
+fn place(wid: u64, lg: quick.log.Log) needs { quick.X11, std.sys.Stdio, std.sys.Clock } {
     if wid == 0u64 { return }
     let size: [i32; 2] = [0i32, 0i32]
-    if quick.X11.screen_size(mut size) != 1u64 { return }
+    if quick.X11.screen_size(mut size) != 1u64 {
+        lg.error("x11: screen_size failed; the panel is left wherever the WM put it")
+        return
+    }
     // ponytail: assumes one display at scale 1; per-monitor placement needs
     // ui's DisplayMetrics, which the Runner does not lease out.
     let x = (size[0] - quick.panel.WIDTH.to_i32()) / 2i32
     let y = size[1] * 22i32 / 100i32
-    let _ = quick.X11.present(wid, x, y)
+    // Each call sends _NET_ACTIVE_WINDOW with a zero timestamp, which mutter
+    // logs as "Buggy client". It runs twice per open, so two of those warnings
+    // in the journal per Ctrl+Space are ours.
+    if quick.X11.present(wid, x, y) != 1u64 {
+        lg.warn("x11: present(${x},${y}) failed; the panel may not be raised or focused")
+    } else {
+        lg.trace("x11: presented at ${x},${y} on a ${size[0]}x${size[1]} screen")
+    }
 }
 
 /// Runs the resident daemon: builds the index, opens the hidden panel, and
@@ -824,11 +921,19 @@ fn run_daemon() -> u8
         return 1u8
     }
 
+    state.log = quick.log.Log {
+        level: quick.log.level_of(std.sys.Env.var("QUICK_LOG") ?? "")
+        t0: std.time.wall_ns()
+    }
+    state.log.info("daemon starting: pid ${std.sys.Process.pid()}, log level ${state.log.level}")
+
     build_index(mut state)
     state.frec = quick.frecency.load()
     state.now_ns = std.time.wall_ns()
+    let t_boost = std.time.wall_ns()
     apply_boosts(mut state.items, state.frec, state.now_ns)
-    std.sys.Stdio.eprintln("quick: indexed ${state.app_count} applications, ${state.items.len() - state.app_count} paths, ${state.frec.len()} remembered")
+    state.log.debug("boosts: applied to ${state.items.len()} items in ${quick.log.since_ms(t_boost)}ms")
+    state.log.info("ready: ${state.app_count} applications, ${state.items.len() - state.app_count} paths, ${state.frec.len()} remembered")
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -838,22 +943,40 @@ fn run_daemon() -> u8
     // applied by the shell diff inside `next`, so the first present can race it.
     // ponytail: two frames beats tracking map events; revisit only if it flickers.
     let present_ticks: u8 = 0u8
-    let trace = !(std.sys.Env.var("QUICK_TRACE") ?? "").is_empty()
-
-    while r.next(mut state, shell, draw, update) {
+    // Rounded corners are cut with an X11 SHAPE region on the same window wgpu
+    // holds its surface on, and re-cut as the panel grows. On this machine's
+    // NVIDIA X11 WSI that is a candidate cause of the `Parent device is lost`
+    // abort that kills the daemon, so it can be switched off without a rebuild
+    // to test whether a session survives: `QUICK_NO_ROUND=1 quick daemon`.
+    let no_round = !(std.sys.Env.var("QUICK_NO_ROUND") ?? "").is_empty()
+    if no_round { state.log.warn("QUICK_NO_ROUND set: corners stay square, SHAPE is never applied") }
+    loop {
+        if !r.next(mut state, shell, draw, update) { break }
         // The window exists after the first shell pass. Strip decorations once,
         // while it is still unmapped: doing it after a map makes mutter withdraw
         // and remap, which desyncs `ui`'s idea of visibility.
-        if wid == 0u64 { wid = quick.X11.style() }
+        if wid == 0u64 {
+            wid = quick.X11.style()
+            if wid == 0u64 {
+                state.log.error("x11: could not find our own window; the panel will keep its decorations")
+            } else {
+                state.log.info("x11: panel window is 0x${wid} (undecorated)")
+            }
+        }
 
         if state.visible {
             if present_ticks < 2u8 {
                 present_ticks += 1u8
-                place(wid)
+                place(wid, state.log)
             }
             // The panel grows as results arrive, so the clip has to follow the
-            // window. This is a no-op unless the geometry actually changed.
-            let _ = quick.X11.round_corners(wid, quick.panel.RADIUS.to_u64())
+            // window. The SHAPE request itself is skipped unless the geometry
+            // changed — but `quick_x11_round` still pays a blocking
+            // GetGeometry round trip on every call to find that out.
+            if !no_round {
+                state.log.trace("x11: round_corners")
+                let _ = quick.X11.round_corners(wid, quick.panel.RADIUS.to_u64())
+            }
         } else {
             present_ticks = 0u8
         }
@@ -863,8 +986,9 @@ fn run_daemon() -> u8
         if state.focus_lost {
             state.focus_lost = false
             let act = quick.X11.is_active(wid)
-            if trace { std.sys.Stdio.eprintln("focus-out: visible=${state.visible} had=${state.had_focus} active=${act}") }
+            state.log.debug("focus-out: visible=${state.visible} had_focus=${state.had_focus} still_active=${act}")
             if state.visible && state.had_focus && act != 1u64 {
+                state.log.info("dismissed: focus went elsewhere")
                 state.visible = false
                 state.had_focus = false
             }
@@ -874,9 +998,20 @@ fn run_daemon() -> u8
         // hidden; a stale result list is far better than a frozen panel.
         if state.restat {
             state.restat = false
-            if !state.visible {
+            if state.visible {
+                state.log.debug("restat: skipped, the panel is open")
+            } else {
+                // Synchronous and unpreemptible: `r.next` is not called again
+                // until this returns, so a Ctrl+Space arriving now waits for
+                // the whole walk. The signal is queued, not lost.
+                let t0 = std.time.wall_ns()
                 build_index(mut state)
                 apply_boosts(mut state.items, state.frec, std.time.wall_ns())
+                let ms = quick.log.since_ms(t0)
+                state.log.info("restat: rebuilt the index in ${ms}ms")
+                if ms >= 250i64 {
+                    state.log.warn("restat: blocked the daemon for ${ms}ms; a keypress in that window waits for it")
+                }
             }
         }
 
@@ -912,7 +1047,10 @@ fn run_daemon() -> u8
 
         if state.launch {
             state.launch = false
+            let t_launch = std.time.wall_ns()
+            let picked = if state.selected < state.rows.len() { state.rows[state.selected].title.clone() } else { "" }
             let key = activate(state)
+            state.log.info("launch: row ${state.selected} \"${picked}\" in ${quick.log.since_ms(t_launch)}ms (key=\"${key}\")")
             if !key.is_empty() {
                 let now = std.time.wall_ns()
                 state.frec.record(key, now)
@@ -928,7 +1066,7 @@ fn run_daemon() -> u8
                     // not fatal — but saying so beats silently forgetting
                     // everything the next time the daemon restarts.
                     std.sys.IoError { .. } =>
-                        std.sys.Stdio.eprintln("quick: could not write ${quick.frecency.path()}; history will not survive a restart")
+                        state.log.error("frecency: could not write ${quick.frecency.path()}; history will not survive a restart")
                 }
                 apply_boosts(mut state.items, state.frec, now)
             }
@@ -944,11 +1082,14 @@ fn run_daemon() -> u8
         loop {
             let got = std.sys.Signals.try_recv(watcher) ?? std.Option<std.sys.Signal>.None
             if got is .None { break }
-            if trace { std.sys.Stdio.eprintln("sig: visible ${state.visible} -> ${!state.visible} active=${quick.X11.is_active(wid)}") }
             state.visible = !state.visible
             state.had_focus = false
             state.focus_lost = false
             if state.visible {
+                // The number that matters for "Ctrl+Space feels slow": every
+                // step between the signal and a drawable panel is inside this
+                // block, so its total is the floor on how fast opening can be.
+                let t_open = std.time.wall_ns()
                 state.query = ""
                 // Pick up anything installed since the last open. Milliseconds
                 // for ~111 entries, and installing an app then failing to find
@@ -957,11 +1098,25 @@ fn run_daemon() -> u8
                 // Re-decay on every show: a panel opened a week later must
                 // rank by what is current then, not by what was hot at login.
                 state.now_ns = std.time.wall_ns()
+                let t_boost = std.time.wall_ns()
                 apply_boosts(mut state.items, state.frec, state.now_ns)
+                let boost_ms = quick.log.since_ms(t_boost)
+                let t_refresh = std.time.wall_ns()
                 refresh(mut state)
+                let open_ms = quick.log.since_ms(t_open)
+                state.log.info("open: ${open_ms}ms total (boosts ${boost_ms}ms, refresh ${quick.log.since_ms(t_refresh)}ms, ${state.items.len()} items, ${state.rows.len()} rows)")
+                if open_ms >= SLOW_WORK_MS {
+                    state.log.warn("open: ${open_ms}ms is over one frame; the panel visibly lags the keypress")
+                }
+            } else {
+                state.log.info("hidden: toggled off")
             }
         }
     }
+    // Only reached when the runner stops of its own accord. The daemon's usual
+    // end is an `abort()` from wgpu inside `r.next`, which never returns here —
+    // so a journal that ends without this line ended in a crash.
+    state.log.info("daemon exiting cleanly")
     std.sys.SignalWatcher.close(move watcher)?
     0u8
 }
@@ -1021,7 +1176,10 @@ pub fn main() -> u8 {
                 try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
             }
             "toggle" => if toggle() { 0u8 } else {
-                std.sys.Stdio.eprintln("quick: no daemon running")
+                // The user-visible symptom of a crashed daemon: the hotkey runs
+                // this, it finds no daemon, and nothing appears on screen. Say
+                // where to look rather than just reporting the absence.
+                std.sys.Stdio.eprintln("quick: no daemon running (it may have crashed; see 'journalctl --user -t quick -b')")
                 1u8
             }
             "install" => {
@@ -1039,25 +1197,29 @@ pub fn main() -> u8 {
 }
 
 test "escape clears a query before it hides the panel" {
-    let s = State { visible: true, query: "fire" }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Dismiss, mut cmds)
-    assert s.query.is_empty() && s.visible
-    update(mut s, .Dismiss, mut cmds)
-    assert !s.visible
+    provide { std.sys.Host } {
+        let s = State { visible: true, query: "fire" }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Dismiss, mut cmds)
+        assert s.query.is_empty() && s.visible
+        update(mut s, .Dismiss, mut cmds)
+        assert !s.visible
+    }
 }
 
 test "selection moves without running off either end" {
-    let s = State {}
-    s.rows.push(quick.panel.Row { title: "a", subtitle: "", kind: .App })
-    s.rows.push(quick.panel.Row { title: "b", subtitle: "", kind: .App })
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Prev, mut cmds)
-    assert s.selected == 0u64
-    update(mut s, .Next, mut cmds)
-    assert s.selected == 1u64
-    update(mut s, .Next, mut cmds)
-    assert s.selected == 1u64
+    provide { std.sys.Host } {
+        let s = State {}
+        s.rows.push(quick.panel.Row { title: "a", subtitle: "", kind: .App })
+        s.rows.push(quick.panel.Row { title: "b", subtitle: "", kind: .App })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Prev, mut cmds)
+        assert s.selected == 0u64
+        update(mut s, .Next, mut cmds)
+        assert s.selected == 1u64
+        update(mut s, .Next, mut cmds)
+        assert s.selected == 1u64
+    }
 }
 
 test "an expression is pinned above the web fallback" {
@@ -1144,49 +1306,59 @@ test "typing after the query is cleared still searches everything" {
 }
 
 test "clicking away raises a dismissal request once focus was held" {
-    let s = State { visible: true }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Focus { on: true }, mut cmds)
-    assert s.had_focus
-    update(mut s, .Focus { on: false }, mut cmds)
-    assert s.focus_lost
+    provide { std.sys.Host } {
+        let s = State { visible: true }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Focus { on: true }, mut cmds)
+        assert s.had_focus
+        update(mut s, .Focus { on: false }, mut cmds)
+        assert s.focus_lost
+    }
 }
 
 test "no dismissal is requested before the panel has ever held focus" {
-    // Showing is not instantaneous: the window is mapped a frame before the
-    // compositor hands it focus. Treating that gap as a click-away would
-    // close the panel the moment it opened.
-    let s = State { visible: true }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Focus { on: false }, mut cmds)
-    assert !s.focus_lost
-    assert s.visible
+    provide { std.sys.Host } {
+        // Showing is not instantaneous: the window is mapped a frame before the
+        // compositor hands it focus. Treating that gap as a click-away would
+        // close the panel the moment it opened.
+        let s = State { visible: true }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Focus { on: false }, mut cmds)
+        assert !s.focus_lost
+        assert s.visible
+    }
 }
 
 test "a focus-out only requests a dismissal, it does not perform one" {
-    // place() forces focus, which flaps; the event alone cannot tell that
-    // apart from a real click-away, so `update` never hides on its own. The
-    // daemon loop re-asks X11 what is active before acting.
-    let s = State { visible: true }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Focus { on: true }, mut cmds)
-    update(mut s, .Focus { on: false }, mut cmds)
-    assert s.focus_lost
-    assert s.visible
+    provide { std.sys.Host } {
+        // place() forces focus, which flaps; the event alone cannot tell that
+        // apart from a real click-away, so `update` never hides on its own. The
+        // daemon loop re-asks X11 what is active before acting.
+        let s = State { visible: true }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Focus { on: true }, mut cmds)
+        update(mut s, .Focus { on: false }, mut cmds)
+        assert s.focus_lost
+        assert s.visible
+    }
 }
 
 test "a hidden panel losing focus stays hidden and asks for nothing" {
-    let s = State { visible: false, had_focus: true }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Focus { on: false }, mut cmds)
-    assert !s.visible && !s.focus_lost
+    provide { std.sys.Host } {
+        let s = State { visible: false, had_focus: true }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Focus { on: false }, mut cmds)
+        assert !s.visible && !s.focus_lost
+    }
 }
 
 test "activating does nothing when there is no selection" {
-    let s = State {}
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Activate, mut cmds)
-    assert !s.launch
+    provide { std.sys.Host } {
+        let s = State {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Activate, mut cmds)
+        assert !s.launch
+    }
 }
 
 test "results group by category without disturbing rank order" {
@@ -1215,62 +1387,70 @@ test "results group by category without disturbing rank order" {
 }
 
 test "page keys move a whole page and stop at both ends" {
-    let s = State {}
-    let i: u64 = 0u64
-    while i < 30u64 {
-        s.rows.push(quick.panel.Row { title: "r${i}", subtitle: "", kind: .App })
-        s.picks.push(SYNTHETIC)
-        i += 1u64
-    }
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .PageNext, mut cmds)
-    assert s.selected == quick.panel.MAX_ROWS
-    update(mut s, .PagePrev, mut cmds)
-    assert s.selected == 0u64
-    // Paging up from the top must not wrap through u64 underflow to the end.
-    update(mut s, .PagePrev, mut cmds)
-    assert s.selected == 0u64
-    let j: u64 = 0u64
-    while j < 10u64 {
+    provide { std.sys.Host } {
+        let s = State {}
+        let i: u64 = 0u64
+        while i < 30u64 {
+            s.rows.push(quick.panel.Row { title: "r${i}", subtitle: "", kind: .App })
+            s.picks.push(SYNTHETIC)
+            i += 1u64
+        }
+        let cmds = ui.Cmds.new<Msg>()
         update(mut s, .PageNext, mut cmds)
-        j += 1u64
+        assert s.selected == quick.panel.MAX_ROWS
+        update(mut s, .PagePrev, mut cmds)
+        assert s.selected == 0u64
+        // Paging up from the top must not wrap through u64 underflow to the end.
+        update(mut s, .PagePrev, mut cmds)
+        assert s.selected == 0u64
+        let j: u64 = 0u64
+        while j < 10u64 {
+            update(mut s, .PageNext, mut cmds)
+            j += 1u64
+        }
+        assert s.selected == 29u64
     }
-    assert s.selected == 29u64
 }
 
 test "tab completes the query to the selected title" {
-    let s = State {}
-    s.items.push(quick.catalog.Item.new(.App, "Terminal", "", "gnome-terminal", ""))
-    s.query = "term"
-    refresh(mut s)
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Complete, mut cmds)
-    assert s.query == "Terminal"
-    assert s.rows.len() > 0u64 && s.rows[0].title == "Terminal"
+    provide { std.sys.Host } {
+        let s = State {}
+        s.items.push(quick.catalog.Item.new(.App, "Terminal", "", "gnome-terminal", ""))
+        s.query = "term"
+        refresh(mut s)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Complete, mut cmds)
+        assert s.query == "Terminal"
+        assert s.rows.len() > 0u64 && s.rows[0].title == "Terminal"
+    }
 }
 
 test "tab never completes to the panel's own output" {
-    let s = State { query: "2+2" }
-    refresh(mut s)
-    assert s.rows[0].kind is .Calc
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Complete, mut cmds)
-    assert s.query == "2+2"
+    provide { std.sys.Host } {
+        let s = State { query: "2+2" }
+        refresh(mut s)
+        assert s.rows[0].kind is .Calc
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Complete, mut cmds)
+        assert s.query == "2+2"
 
-    s.selected = s.rows.len() - 1u64
-    assert s.rows[s.selected].kind is .Web
-    update(mut s, .Complete, mut cmds)
-    assert s.query == "2+2"
+        s.selected = s.rows.len() - 1u64
+        assert s.rows[s.selected].kind is .Web
+        update(mut s, .Complete, mut cmds)
+        assert s.query == "2+2"
+    }
 }
 
 test "ctrl+enter asks to reveal the containing folder" {
-    let s = State {}
-    s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
-    s.rows.push(row_of(s.items[0]))
-    s.picks.push(0u64)
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Reveal, mut cmds)
-    assert s.reveal
+    provide { std.sys.Host } {
+        let s = State {}
+        s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
+        s.rows.push(row_of(s.items[0]))
+        s.picks.push(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Reveal, mut cmds)
+        assert s.reveal
+    }
 }
 
 test "a file row falls back to its path when the index stored no subtitle" {
@@ -1330,42 +1510,44 @@ test "a learned query-and-result pair sticks after one correction" {
 }
 
 test "the panel does not resize while a query is being typed" {
-    // Reported as jitter: every height change is an X11 configure and a wgpu
-    // swapchain rebuild, and a query passes through many result counts on the
-    // way in ("f" matches hundreds, "firefo" matches one).
-    let s = State {}
-    let i: u64 = 0u64
-    while i < 40u64 {
-        s.items.push(quick.catalog.Item.new(.App, "fire${i}", "", "fire${i}", ""))
-        i += 1u64
+    provide { std.sys.Host } {
+        // Reported as jitter: every height change is an X11 configure and a wgpu
+        // swapchain rebuild, and a query passes through many result counts on the
+        // way in ("f" matches hundreds, "firefo" matches one).
+        let s = State {}
+        let i: u64 = 0u64
+        while i < 40u64 {
+            s.items.push(quick.catalog.Item.new(.App, "fire${i}", "", "fire${i}", ""))
+            i += 1u64
+        }
+        s.items.push(quick.catalog.Item.new(.App, "firefox", "", "firefox", ""))
+
+        s.query = "f"
+        refresh(mut s)
+        let settled = s.panel_h
+
+        // Narrowing keystroke by keystroke must not move it.
+        s.query = "fi"
+        refresh(mut s)
+        assert s.panel_h == settled
+        s.query = "fir"
+        refresh(mut s)
+        assert s.panel_h == settled
+        s.query = "firefox"
+        refresh(mut s)
+        assert s.panel_h == settled
+
+        // Nor may moving the selection, which used to resize across a section
+        // boundary.
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Next, mut cmds)
+        assert s.panel_h == settled
+
+        // Clearing the query is a deliberate reset, so it may shrink.
+        s.query = ""
+        refresh(mut s)
+        assert s.panel_h < settled
     }
-    s.items.push(quick.catalog.Item.new(.App, "firefox", "", "firefox", ""))
-
-    s.query = "f"
-    refresh(mut s)
-    let settled = s.panel_h
-
-    // Narrowing keystroke by keystroke must not move it.
-    s.query = "fi"
-    refresh(mut s)
-    assert s.panel_h == settled
-    s.query = "fir"
-    refresh(mut s)
-    assert s.panel_h == settled
-    s.query = "firefox"
-    refresh(mut s)
-    assert s.panel_h == settled
-
-    // Nor may moving the selection, which used to resize across a section
-    // boundary.
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Next, mut cmds)
-    assert s.panel_h == settled
-
-    // Clearing the query is a deliberate reset, so it may shrink.
-    s.query = ""
-    refresh(mut s)
-    assert s.panel_h < settled
 }
 
 test "a destructive session action needs a deliberate query" {
@@ -1409,21 +1591,23 @@ test "the guard only applies to guarded items" {
 }
 
 test "copying a result picks the right text for its kind" {
-    let s = State {}
-    s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
-    s.rows.push(row_of(s.items[0]))
-    s.picks.push(0u64)
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s, .Copy, mut cmds)
-    assert s.copy_text == "/home/x/notes.md"
+    provide { std.sys.Host } {
+        let s = State {}
+        s.items.push(quick.catalog.Item.new(.File, "notes.md", "", "/home/x/notes.md", ""))
+        s.rows.push(row_of(s.items[0]))
+        s.picks.push(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Copy, mut cmds)
+        assert s.copy_text == "/home/x/notes.md"
 
-    // A calculator row is synthetic, so its title IS the answer.
-    let t = State { query: "2+2" }
-    refresh(mut t)
-    assert t.rows[0].kind is .Calc
-    t.selected = 0u64
-    update(mut t, .Copy, mut cmds)
-    assert t.copy_text == "4"
+        // A calculator row is synthetic, so its title IS the answer.
+        let t = State { query: "2+2" }
+        refresh(mut t)
+        assert t.rows[0].kind is .Calc
+        t.selected = 0u64
+        update(mut t, .Copy, mut cmds)
+        assert t.copy_text == "4"
+    }
 }
 
 test "clipboard entries join the catalog and leave again" {

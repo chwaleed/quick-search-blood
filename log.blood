@@ -1,0 +1,177 @@
+/// Leveled, timestamped logging for the daemon.
+///
+/// Output goes to stderr and nowhere else. That is not a shortcut: the daemon
+/// is started from `~/.config/autostart/quick.desktop`, so systemd already
+/// captures its stderr into the journal, with its own wall clock, PID and
+/// boot-scoping. `journalctl --user -t quick` is a better log reader than
+/// anything this file could grow into, and the crash that started this work was
+/// read straight out of it. A second hand-rolled file sink would add rotation,
+/// truncation and interleaving bugs to buy nothing.
+///
+/// The one thing the journal cannot supply is *elapsed* time, so every line
+/// carries `+SECONDS.mmm` since the daemon started. Perf work reads as a
+/// column of deltas rather than subtracted wall clocks.
+namespace quick.log
+
+/// Verbosity, lowest value first. `QUICK_LOG` selects the threshold by name.
+@derive(Eq, Show, Copy)
+pub enum Level {
+    Error
+    Warn
+    Info
+    Debug
+    Trace
+}
+
+/// Ordering for the threshold test. `@derive(Eq)` gives equality, not `<`, and
+/// a level is only useful if it can be compared.
+pub fn Level.rank(l: Level) -> u8 {
+    match l {
+        .Error => 0u8
+        .Warn => 1u8
+        .Info => 2u8
+        .Debug => 3u8
+        .Trace => 4u8
+    }
+}
+
+pub fn Level.tag(l: Level) -> str {
+    match l {
+        .Error => "ERROR"
+        .Warn => "WARN "
+        .Info => "INFO "
+        .Debug => "DEBUG"
+        .Trace => "TRACE"
+    }
+}
+
+/// Parses `QUICK_LOG`. Unknown values fall back to `Info` rather than being
+/// refused: a typo in an env var must not change what the daemon logs about
+/// itself, and silently logging less is the worse failure.
+pub fn level_of(name: str) -> Level {
+    match std.text.ascii_lower_str(name.trim()) {
+        "error" => .Error
+        "warn" => .Warn
+        "warning" => .Warn
+        "info" => .Info
+        "debug" => .Debug
+        "trace" => .Trace
+        _ => .Info
+    }
+}
+
+/// A logger: the active threshold and the instant the daemon started.
+///
+/// Carried in `State` and passed explicitly rather than read from the
+/// environment per call. Blood has no mutable globals, and re-reading
+/// `QUICK_LOG` on every line would put a lookup on the keystroke path to answer
+/// a question whose answer cannot change.
+@derive(Copy)
+pub struct Log {
+    pub level: Level = .Info
+    /// `std.time.wall_ns()` at startup, so every line can print a delta.
+    pub t0: i64 = 0i64
+}
+
+pub fn Log.on(lg: Log, l: Level) -> bool {
+    l.rank() <= lg.level.rank()
+}
+
+/// `+SECONDS.mmm` since startup. Integer math throughout: a float here would
+/// print `1.2000000000000002` often enough to matter.
+pub fn Log.stamp(lg: Log, now_ns: i64) -> str {
+    let ms = if now_ns > lg.t0 { (now_ns - lg.t0) / 1000000i64 } else { 0i64 }
+    let secs = ms / 1000i64
+    let rem = ms % 1000i64
+    "+${secs}.${pad3(rem)}"
+}
+
+/// Zero-pads to three digits so the fractional part of a stamp lines up.
+pub fn pad3(n: i64) -> str {
+    if n >= 100i64 { return "${n}" }
+    if n >= 10i64 { return "0${n}" }
+    "00${n}"
+}
+
+/// Emits one line, if `l` passes the threshold.
+///
+/// Every line is a separate `eprintln`, which is a separate `write(2)`. That is
+/// deliberate: a buffered logger loses exactly the tail you need when the
+/// process dies by `abort()`, which is how this daemon actually dies.
+pub fn Log.at(lg: Log, l: Level, msg: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !lg.on(l) { return }
+    std.sys.Stdio.eprintln("quick ${lg.stamp(std.time.wall_ns())} ${l.tag()} ${msg}")
+}
+
+pub fn Log.error(lg: Log, msg: str) needs { std.sys.Stdio, std.sys.Clock } { lg.at(.Error, msg) }
+pub fn Log.warn(lg: Log, msg: str) needs { std.sys.Stdio, std.sys.Clock } { lg.at(.Warn, msg) }
+pub fn Log.info(lg: Log, msg: str) needs { std.sys.Stdio, std.sys.Clock } { lg.at(.Info, msg) }
+pub fn Log.debug(lg: Log, msg: str) needs { std.sys.Stdio, std.sys.Clock } { lg.at(.Debug, msg) }
+pub fn Log.trace(lg: Log, msg: str) needs { std.sys.Stdio, std.sys.Clock } { lg.at(.Trace, msg) }
+
+/// Milliseconds from `start_ns` until now, for timing a span.
+pub fn since_ms(start_ns: i64) -> i64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if now > start_ns { (now - start_ns) / 1000000i64 } else { 0i64 }
+}
+
+/// Microseconds, for spans too short to show up in whole milliseconds — a
+/// keystroke on a warm index is one of them.
+pub fn since_us(start_ns: i64) -> i64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if now > start_ns { (now - start_ns) / 1000i64 } else { 0i64 }
+}
+
+test "levels order from error up to trace" {
+    assert Level.Error.rank() < Level.Warn.rank()
+    assert Level.Warn.rank() < Level.Info.rank()
+    assert Level.Info.rank() < Level.Debug.rank()
+    assert Level.Debug.rank() < Level.Trace.rank()
+}
+
+test "a threshold admits its own level and everything louder" {
+    let lg = Log { level: .Info }
+    assert lg.on(.Error)
+    assert lg.on(.Warn)
+    assert lg.on(.Info)
+    assert !lg.on(.Debug)
+    assert !lg.on(.Trace)
+}
+
+test "error-only still admits errors, and trace admits everything" {
+    let quiet = Log { level: .Error }
+    assert quiet.on(.Error)
+    assert !quiet.on(.Warn)
+    let loud = Log { level: .Trace }
+    assert loud.on(.Error)
+    assert loud.on(.Trace)
+}
+
+test "a level name parses in any case, and a typo does not silence the log" {
+    assert level_of("debug") == Level.Debug
+    assert level_of("DEBUG") == Level.Debug
+    assert level_of("  warn ") == Level.Warn
+    assert level_of("warning") == Level.Warn
+    // The important one: nonsense must not mean "log nothing".
+    assert level_of("verbose") == Level.Info
+    assert level_of("") == Level.Info
+}
+
+test "a stamp counts from t0 and pads its milliseconds" {
+    let lg = Log { level: .Info, t0: 1000000000i64 }
+    // Exactly one second later.
+    assert lg.stamp(2000000000i64) == "+1.000"
+    // 1.5s, and a two-digit remainder keeps its leading zero.
+    assert lg.stamp(2500000000i64) == "+1.500"
+    assert lg.stamp(1050000000i64) == "+0.050"
+    assert lg.stamp(1005000000i64) == "+0.005"
+    // A clock that went backwards reads as zero rather than wrapping.
+    assert lg.stamp(0i64) == "+0.000"
+}
+
+test "pad3 only pads what needs it" {
+    assert pad3(0i64) == "000"
+    assert pad3(7i64) == "007"
+    assert pad3(70i64) == "070"
+    assert pad3(700i64) == "700"
+}
