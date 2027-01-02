@@ -70,6 +70,39 @@ pub fn offers(name: str, prefix: str) -> bool {
     quick.rank.starts_with_ci(name, prefix)
 }
 
+/// The one candidate to suggest, when no common prefix extends the query.
+///
+/// Readline stops at the longest common prefix and says nothing more, which is
+/// never wrong but often silent: a home directory holding `Payon`,
+/// `PharmaSpot`, `PI`, `Pictures` and `portfolio` shares no prefix past `p`,
+/// so typing `p` suggested nothing at all. fish picks a single candidate
+/// instead, and a visible guess the user can see and ignore beats an empty
+/// box.
+///
+/// Directories first, then the shortest name, then alphabetically. Shortest
+/// wins because a short name is usually the thing itself and a long one is
+/// usually a variant of it — `BrainBox` before `brainbox video`, `PI` before
+/// `Pictures`.
+pub fn best(cands: [Cand]) -> str {
+    if cands.len() == 0u64 { return "" }
+    let pick = 0u64
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let a = cands[i]
+        let b = cands[pick]
+        let better = if a.is_dir != b.is_dir {
+            a.is_dir
+        } else if a.name.len() != b.name.len() {
+            a.name.len() < b.name.len()
+        } else {
+            std.text.ascii_lower_str(a.name) < std.text.ascii_lower_str(b.name)
+        }
+        if better { pick = i }
+        i += 1u64
+    }
+    cands[pick].name.clone()
+}
+
 /// Entries of `dir` that could complete `prefix`.
 ///
 /// An unreadable directory yields nothing rather than failing: completion is
@@ -87,6 +120,27 @@ pub fn candidates(dir: str, prefix: str) -> Vec<Cand> needs { std.sys.Fs } {
         if out.len() >= MAX_CANDIDATES { break }
     }
     out
+}
+
+/// Just the candidates whose case matches what was typed.
+priv fn same_case_only(cands: [Cand], prefix: str) -> Vec<Cand> {
+    let out: Vec<Cand> = []
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if cands[i].name.starts_with(prefix) { out.push(cands[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether the candidate called `name` is a directory.
+priv fn is_dir_named(cands: [Cand], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if cands[i].name == name { return cands[i].is_dir }
+        i += 1u64
+    }
+    false
 }
 
 /// The longest prefix every candidate shares, case-sensitively.
@@ -133,8 +187,16 @@ pub fn complete(partial: str, home: str) -> str needs { std.sys.Fs } {
     let expanded = quick.term.expand_home(partial, home)
     let (dir, prefix) = split(expanded)
     if dir.is_empty() { return partial.clone() }
-    let cands = candidates(dir.clone(), prefix.clone())
-    if cands.len() == 0u64 { return partial.clone() }
+    let all = candidates(dir.clone(), prefix.clone())
+    if all.len() == 0u64 { return partial.clone() }
+
+    // Two tiers, the way zsh's `matcher-list` does it: try the exact-case
+    // matches first and fall back to the case-insensitive ones only when
+    // there are none. Without this, typing `br` in a directory holding both
+    // `BrainBox` and `brainbox video` has no case-sensitive answer and the
+    // suggestion would silently change what the user had already typed.
+    let exact = same_case_only(all.view_of(), prefix.clone())
+    let cands = if exact.len() > 0u64 { move exact } else { move all }
 
     let shared = common_prefix(cands.view_of())
     let head = if dir == "/" { "/" } else { "${dir}/" }
@@ -145,8 +207,14 @@ pub fn complete(partial: str, home: str) -> str needs { std.sys.Fs } {
     // cannot be walked past a directory whose name you already know.
     if cands.len() == 1u64 && cands[0].is_dir { return "${head}${cands[0].name}/" }
 
-    // Nothing more is certain than what was typed; the user must disambiguate.
-    if shared.len() <= prefix.len() { return partial.clone() }
+    // Nothing is shared past what was typed, so offer the best single
+    // candidate rather than nothing at all.
+    if shared.len() <= prefix.len() {
+        let one = best(cands.view_of())
+        if one.is_empty() || one.len() <= prefix.len() { return partial.clone() }
+        let only_dir = is_dir_named(cands.view_of(), one)
+        return if only_dir { "${head}${one}/" } else { "${head}${one}" }
+    }
 
     "${head}${shared}"
 }
@@ -259,8 +327,11 @@ test "completion walks a real directory tree" {
         std.sys.Fs.make_dir_all("/h/comics")?
         std.sys.write_text("/h/notes.md", "x")?
 
-        // Two matches: stop at what they share.
-        assert complete("/h/co", "/h") == "/h/co"
+        // Two matches sharing no more than what was typed. Readline stops
+        // here and says nothing; this offers the better of the two instead,
+        // because an empty box taught users the feature was broken. `code`
+        // beats `comics` on length.
+        assert complete("/h/co", "/h") == "/h/code/"
         // One match, a directory: step into it.
         assert complete("/h/cod", "/h") == "/h/code/"
         // One match, a file: complete the name, no slash.

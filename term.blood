@@ -22,6 +22,15 @@ namespace quick.term
 pub struct Request {
     pub dir: str
     pub cmd: str
+    /// `dir` with its trailing whitespace left on.
+    ///
+    /// A directory name may END IN A SPACE — this machine has `~/PI `, which
+    /// is what found this. Trimming is needed to let `~/code > ls` breathe
+    /// around the `>`, but it also silently turned `~/PI ` into `~/PI`, a path
+    /// that does not exist, and the terminal then spawned into a missing
+    /// directory and died. The caller checks this form against the filesystem
+    /// first; see `quick.resolve_term_dir`.
+    pub dir_raw: str = ""
 }
 
 /// Expands a leading `~` against `home`.
@@ -65,9 +74,11 @@ pub fn parse(q: str, home: str) -> std.Option<Request> {
     // said anything.
     if left.is_empty() && right.is_empty() { return .None }
 
+    let left_raw = q[0u64..cut].trim_start().clone()
     .Some(Request {
         dir: if left.is_empty() { home.clone() } else { expand_home(left, home) }
         cmd: right
+        dir_raw: if left_raw.is_empty() { home.clone() } else { expand_home(left_raw, home) }
     })
 }
 
@@ -124,6 +135,18 @@ test "a tilde is expanded, and only where it means the home directory" {
     assert expand_home("/a/~/b", "/home/u") == "/a/~/b"
     // With no HOME there is nothing to expand to, so it is left alone.
     assert expand_home("~/x", "") == "~/x"
+}
+
+test "a directory whose name ends in a space survives the split" {
+    // Regression from a real directory on the dev machine: `~/PI ` has a
+    // trailing space, and trimming turned it into `~/PI`, which does not
+    // exist. The terminal then started in a missing directory and vanished.
+    let r = parse("/home/u/PI > code .", "/home/u") ?? return assert false
+    assert r.cmd == "code ."
+    // The trimmed form is what is usually right...
+    assert r.dir == "/home/u/PI"
+    // ...and the raw form keeps the space, for the caller to check on disk.
+    assert r.dir_raw == "/home/u/PI "
 }
 
 test "only the first bracket splits, so a command may contain more" {

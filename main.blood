@@ -398,6 +398,29 @@ fn fill_paths(mut s: State, q: str) {
     push_grouped_hits(mut s, picks.view_of(), best.view_of(), MAX_PER_KIND)
 }
 
+/// Picks whichever spelling of a terminal request's directory actually exists.
+///
+/// `term.parse` trims around the `>` so `~/code > ls` works, but a directory
+/// name is allowed to end in a space and this machine has one: `~/PI `.
+/// Trimming turned it into `~/PI`, which does not exist, so the terminal
+/// spawned into a missing directory and died with nothing on screen.
+///
+/// Checked against the filesystem rather than guessed: the trimmed form is
+/// right almost always, and the raw form is preferred only when the trimmed
+/// one is not there and it is.
+fn resolve_term_dir(mut s: State) needs { std.sys.Fs } {
+    let req = s.term ?? return
+    if req.dir_raw == req.dir { return }
+    let trimmed_ok = try { std.sys.Fs.exists(req.dir)? } catch { std.sys.IoError { .. } => false }
+    if trimmed_ok { return }
+    let raw_ok = try { std.sys.Fs.exists(req.dir_raw)? } catch { std.sys.IoError { .. } => false }
+    if !raw_ok { return }
+    let fixed = quick.term.Request { dir: req.dir_raw.clone(), cmd: req.cmd.clone(), dir_raw: req.dir_raw.clone() }
+    // The row shows where the command will run, so it has to agree.
+    if s.rows.len() > 0u64 { s.rows[0].subtitle = quick.term.subtitle(fixed) }
+    s.term = .Some(fixed)
+}
+
 /// Recomputes the dim suggestion drawn after the query.
 ///
 /// Only for a path. The box is shared with ordinary searches, and a suffix
@@ -639,6 +662,9 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
             let t0 = std.time.wall_ns()
             let narrowed = quick.rank.is_append(s.last_query, s.query.trim())
             refresh(mut s)
+            // After `refresh`, which is what builds the terminal request this
+            // corrects.
+            resolve_term_dir(mut s)
             let us = quick.log.since_us(t0)
             s.log.debug("keystroke: ${s.query.len()}ch -> ${s.rows.len()} rows in ${us}us (${if narrowed { "narrowed" } else { "full scan" }} over ${s.items.len()} items)")
             if us >= SLOW_KEYSTROKE_US {
