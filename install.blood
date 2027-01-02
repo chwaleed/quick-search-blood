@@ -172,6 +172,45 @@ pub fn choose_binding(existing: [str]) -> str {
     BINDING.clone()
 }
 
+/// The extension's uuid, which is also its directory name and its status-area
+/// key. It must match `extension/metadata.json` exactly or GNOME will not load
+/// it.
+pub const EXT_UUID: str = "quick@chwaleed.github.io"
+
+/// A `.desktop` entry so GNOME has something to match `WM_CLASS` against.
+///
+/// `NoDisplay=true` keeps it out of the app grid — this is a hotkey launcher,
+/// not something you click. It exists so that anything which *does* resolve the
+/// window to an application (a screenshot tool, an accessibility dump, the
+/// window list if an extension re-enables it) finds a real name and icon rather
+/// than falling back to a generic cog, which is what it showed before.
+///
+/// `StartupWMClass` is the actual matcher: the panel sets `WM_CLASS` to
+/// `quick`, and without this key GNOME matches on the desktop file's basename,
+/// which only works by accident.
+pub fn desktop_body(exe: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${shell_quote(exe)} toggle\nIcon=quick\nStartupWMClass=quick\nNoDisplay=true\nTerminal=false\nCategories=Utility;\n"
+}
+
+pub fn desktop_path(home: str) -> str {
+    "${home}/.local/share/applications/quick.desktop"
+}
+
+/// Where the icon goes. `scalable/apps` is the theme directory GNOME looks in
+/// for an `Icon=quick`, and a `-symbolic` copy is what the top-bar button asks
+/// for so the shell recolours it to match the panel foreground.
+pub fn icon_path(home: str) -> str {
+    "${home}/.local/share/icons/hicolor/scalable/apps/quick.svg"
+}
+
+pub fn symbolic_icon_path(home: str) -> str {
+    "${home}/.local/share/icons/hicolor/symbolic/apps/quick-symbolic.svg"
+}
+
+pub fn ext_dir(home: str) -> str {
+    "${home}/.local/share/gnome-shell/extensions/${EXT_UUID}"
+}
+
 /// The systemd user unit that starts the daemon and, crucially, restarts it.
 ///
 /// This replaces the autostart `.desktop`, which has no restart policy: the
@@ -224,7 +263,23 @@ priv fn gsettings(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio
 /// A missing schema (no ibus installed) exits nonzero, which is expected here,
 /// so this one stays quiet and reads as "nothing bound".
 priv fn gsettings_get(argv: Vec<str>) -> str needs { std.sys.Process } {
-    let out = try { std.sys.Process.run(std.sys.argv_command(argv))? } catch {
+    // `std.sys.argv_command` sets `stdout = Stream.Null` — it is shaped for a
+    // compiler, whose output you do not want. Reading `out.stdout` from it
+    // therefore returned "" for EVERY call, which meant:
+    //
+    //   - `merged_list` was always handed an empty current value, so it
+    //     returned a one-element list and REPLACED whatever was there. This
+    //     wiped five live GNOME extensions off this machine when the extension
+    //     installer started using it, and had the same power over anyone's
+    //     custom keybindings.
+    //   - `rival_bindings` always read "", so `choose_binding` never saw a
+    //     collision and would silently steal Ctrl+Space from ibus — the exact
+    //     failure its own comment says it exists to prevent.
+    //
+    // Capturing stdout is the whole point of a `get`.
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    let out = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return ""
         std.sys.Nonzero { .. } => return ""
     }
@@ -308,7 +363,150 @@ pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.En
     }
     if !gsettings(["systemctl", "--user", "daemon-reload"]) { return false }
     if !gsettings(["systemctl", "--user", "enable", "--now", "quick.service"]) { return false }
+
+    // Everything below is cosmetic: the launcher works without an icon, a
+    // desktop entry or a panel button. So each step reports and continues
+    // rather than failing the install — refusing to bind the hotkey because a
+    // theme directory was unwritable would be the wrong trade.
+    install_desktop(exe, home)
+    install_extension(exe, home)
     true
+}
+
+/// Writes the desktop entry and the icons. Cosmetic, so failures only warn.
+priv fn install_desktop(exe: str, home: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let apps = "${home}/.local/share/applications"
+    let _ = try { std.sys.Fs.make_dir_all(apps)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not create ${apps}; the window may show a generic icon")
+            return
+        }
+    }
+    let _ = try { std.sys.write_text(desktop_path(home), desktop_body(exe))? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not write ${desktop_path(home)}")
+    }
+
+    // The icon is shipped beside the binary rather than embedded, so it can be
+    // edited without a rebuild.
+    let src = "${repo_dir(exe)}/assets/quick.svg"
+    let svg = try { std.sys.Fs.read_text(src)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: no icon at ${src}; the top-bar button falls back to a stock search icon")
+            return
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("quick: ${src} is not valid UTF-8; skipping the icon")
+            return
+        }
+    }
+    // Twice, under two names: `Icon=quick` resolves in `scalable/apps`, while
+    // the panel button asks for `quick-symbolic`, which the shell only
+    // recolours if it is found in a `symbolic` directory.
+    write_icon(icon_path(home), svg.clone())
+    write_icon(symbolic_icon_path(home), svg.clone())
+    let _ = gsettings(["gtk-update-icon-cache", "-f", "-t", "${home}/.local/share/icons/hicolor"])
+}
+
+priv fn write_icon(path: str, body: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = std.path.parent(path.clone()) ?? ""
+    if dir.is_empty() { return }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not create ${dir}")
+            return
+        }
+    }
+    let _ = try { std.sys.write_text(path.clone(), body)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not write ${path}")
+    }
+}
+
+/// The directory the binary sits in, which is where its `assets/` and
+/// `extension/` live in a built checkout.
+pub fn repo_dir(exe: str) -> str {
+    // `std.path.parent("quick")` is `Some("")`, not `None`, so `??` alone never
+    // fires and the assets would be looked for at `/assets/quick.svg`.
+    let p = std.path.parent(exe.clone()) ?? ""
+    if p.is_empty() { return "." }
+    p
+}
+
+/// Deletes a path if it is there. A file that was never installed is not an
+/// uninstall failure, so a missing one is silence rather than an error.
+priv fn remove_if_there(path: str) needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !there { return }
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Copies the shell extension into place, compiles its schema and enables it.
+///
+/// The files are copied from the checkout rather than embedded as Blood string
+/// literals: they are JavaScript and XML, and three of them, and embedding
+/// would mean every shell-API fix needed a Blood rebuild.
+priv fn install_extension(exe: str, home: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let src = "${repo_dir(exe)}/extension"
+    let dst = ext_dir(home)
+    let there = try { std.sys.Fs.exists("${src}/metadata.json")? } catch { std.sys.IoError { .. } => false }
+    if !there {
+        std.sys.Stdio.eprintln("quick: no extension/ beside the binary; skipping the top-bar button")
+        return
+    }
+    let _ = try { std.sys.Fs.make_dir_all("${dst}/schemas")? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not create ${dst}")
+            return
+        }
+    }
+    let files = [
+        "metadata.json",
+        "extension.js",
+        "prefs.js",
+        "schemas/org.gnome.shell.extensions.quick.gschema.xml",
+    ]
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel = files[i]
+        i += 1u64
+        let body = try { std.sys.Fs.read_text("${src}/${rel}")? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quick: could not read ${src}/${rel}")
+                return
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("quick: ${src}/${rel} is not valid UTF-8")
+                return
+            }
+        }
+        let _ = try { std.sys.write_text("${dst}/${rel}", body)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quick: could not write ${dst}/${rel}")
+                return
+            }
+        }
+    }
+    // Without this the extension loads and then throws on `getSettings()`.
+    if !gsettings(["glib-compile-schemas", "${dst}/schemas"]) { return }
+    // `--schemadir` because the schema lives with the extension and is not in
+    // the system schema path; without it gsettings answers "No such schema
+    // org.gnome.shell.extensions.quick" and the button never learns the path.
+    let _ = gsettings([
+        "gsettings", "--schemadir", "${dst}/schemas",
+        "set", "org.gnome.shell.extensions.quick", "exe-path", "\"${exe}\"",
+    ])
+
+    // NOT `gnome-extensions enable`: that asks the running shell, which has not
+    // scanned the directory we just created and answers "Extension
+    // quick@... does not exist". Writing the uuid into the same list the shell
+    // reads at startup is durable — it is enabled from the next shell start,
+    // which is exactly when it first becomes loadable on X11 anyway.
+    let current = gsettings_get(["gsettings", "get", "org.gnome.shell", "enabled-extensions"])
+    let merged = merged_list(current, EXT_UUID)
+    if !gsettings(["gsettings", "set", "org.gnome.shell", "enabled-extensions", merged]) { return }
+
+    // X11 loads extensions at shell start, so a freshly copied one is enabled
+    // but not yet running. Saying so beats the user deciding it is broken.
+    std.sys.Stdio.eprintln("quick: top-bar button installed — log out and back in (or Alt+F2, type r, Enter) to show it")
 }
 
 /// Removes the keybinding and the autostart entry.
@@ -332,6 +530,28 @@ pub fn uninstall() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         }
         let _ = gsettings(["systemctl", "--user", "daemon-reload"])
     }
+    // The panel button would otherwise stay in the top bar, running a binary
+    // that is no longer bound to anything.
+    let ext = ext_dir(home)
+    let had_ext = try { std.sys.Fs.exists("${ext}/metadata.json")? } catch { std.sys.IoError { .. } => false }
+    if had_ext {
+        // Mirror of install: take the uuid back out of the list the shell reads,
+        // rather than asking the running shell to disable it.
+        let enabled = gsettings_get(["gsettings", "get", "org.gnome.shell", "enabled-extensions"])
+        let _ = gsettings(["gsettings", "set", "org.gnome.shell", "enabled-extensions", pruned_list(enabled, EXT_UUID)])
+        remove_if_there("${ext}/schemas/org.gnome.shell.extensions.quick.gschema.xml")
+        remove_if_there("${ext}/schemas/gschemas.compiled")
+        remove_if_there("${ext}/metadata.json")
+        remove_if_there("${ext}/extension.js")
+        remove_if_there("${ext}/prefs.js")
+        // Directories only go once they are empty, which they now are.
+        let _ = try { std.sys.Fs.remove("${ext}/schemas")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(ext)? } catch { std.sys.IoError { .. } => () }
+    }
+    remove_if_there(desktop_path(home))
+    remove_if_there(icon_path(home))
+    remove_if_there(symbolic_icon_path(home))
+
     let path = autostart_path(home)
     // exists() first: removing a file that was never written is not a failure,
     // and treating it as one would make a clean uninstall exit nonzero.
@@ -376,6 +596,59 @@ test "pruning the only entry yields an empty list" {
     assert pruned_list("['${KEY_PATH}']", KEY_PATH) == "@as []"
     // Already absent, so nothing changes.
     assert pruned_list("@as []", KEY_PATH) == "@as []"
+}
+
+test "merging into a populated list keeps every existing entry" {
+    // Regression with teeth: `gsettings_get` dropped stdout, so `merged_list`
+    // was always handed "" and returned a ONE-element list. That replaced the
+    // five extensions live on the dev machine (dock, desktop icons, tiling,
+    // appindicators) and could do the same to anyone's custom keybindings.
+    let real = "['ding@rastersoft.com', 'ubuntu-dock@ubuntu.com', 'ubuntu-appindicators@ubuntu.com']"
+    let got = merged_list(real, EXT_UUID)
+    assert got.contains("ding@rastersoft.com")
+    assert got.contains("ubuntu-dock@ubuntu.com")
+    assert got.contains("ubuntu-appindicators@ubuntu.com")
+    assert got.contains(EXT_UUID)
+    // And removing ours again leaves the other three untouched.
+    let back = pruned_list(got, EXT_UUID)
+    assert back.contains("ding@rastersoft.com")
+    assert back.contains("ubuntu-dock@ubuntu.com")
+    assert back.contains("ubuntu-appindicators@ubuntu.com")
+    assert !back.contains(EXT_UUID)
+}
+
+test "the desktop entry names an icon and matches the panel's WM_CLASS" {
+    let b = desktop_body("/usr/bin/quick")
+    // Regression: with no entry at all, GNOME matched the window to nothing and
+    // drew a generic cog in the dash.
+    assert b.contains("Icon=quick")
+    assert b.contains("StartupWMClass=quick")
+    // A hotkey launcher has no business in the app grid.
+    assert b.contains("NoDisplay=true")
+    assert b.contains("Exec='/usr/bin/quick' toggle")
+    assert desktop_path("/home/x") == "/home/x/.local/share/applications/quick.desktop"
+}
+
+test "the icons land where the theme and the shell each look" {
+    // `Icon=quick` is resolved out of scalable/apps...
+    assert icon_path("/home/x") == "/home/x/.local/share/icons/hicolor/scalable/apps/quick.svg"
+    // ...while the panel button asks for `quick-symbolic`, which is only
+    // recoloured to match the top bar when found under `symbolic`.
+    assert symbolic_icon_path("/home/x") == "/home/x/.local/share/icons/hicolor/symbolic/apps/quick-symbolic.svg"
+}
+
+test "the extension installs under its own uuid" {
+    // GNOME loads an extension only from a directory named exactly its uuid,
+    // and metadata.json must agree or the shell refuses it.
+    assert EXT_UUID == "quick@chwaleed.github.io"
+    assert ext_dir("/home/x") == "/home/x/.local/share/gnome-shell/extensions/quick@chwaleed.github.io"
+}
+
+test "the shipped assets are found beside the binary" {
+    assert repo_dir("/opt/quick/quick") == "/opt/quick"
+    // A bare name has no directory, so the search falls back to the cwd rather
+    // than to the filesystem root.
+    assert repo_dir("quick") == "."
 }
 
 test "the keybinding command is a parseable gvariant, not a bare shell string" {

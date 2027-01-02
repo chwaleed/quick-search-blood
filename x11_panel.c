@@ -127,6 +127,20 @@ uint64_t quick_x11_style(void) {
         xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, motif, motif, 32, 5, &hints);
     }
 
+    // A launcher panel is not an application window, and saying so is what
+    // keeps it out of the dash and the window switcher. Without this mutter
+    // sees an untyped window, defaults it to _NET_WM_WINDOW_TYPE_NORMAL and
+    // lists it as a running app — with a generic cog for an icon, since
+    // nothing matches its WM_CLASS.
+    //
+    // The type is read when the window is mapped, so setting it here (while
+    // still unmapped) is both correct and the only chance to set it.
+    xcb_atom_t wtype = q_atom(c, "_NET_WM_WINDOW_TYPE");
+    xcb_atom_t utility = q_atom(c, "_NET_WM_WINDOW_TYPE_UTILITY");
+    if (wtype != XCB_ATOM_NONE && utility != XCB_ATOM_NONE) {
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, wtype, XCB_ATOM_ATOM, 32, 1, &utility);
+    }
+
     // Keep it off the taskbar and the window switcher, and above normal windows.
     xcb_atom_t state = q_atom(c, "_NET_WM_STATE");
     xcb_atom_t above = q_atom(c, "_NET_WM_STATE_ABOVE");
@@ -138,6 +152,50 @@ uint64_t quick_x11_style(void) {
     }
     xcb_flush(c);
     return (uint64_t)w;
+}
+
+// Re-asserts SKIP_TASKBAR and SKIP_PAGER on a window that is already mapped.
+//
+// The REPLACE in `quick_x11_style` only holds while the window is unmapped.
+// Once it is mapped, `pkg/ui` and mutter rewrite `_NET_WM_STATE` for their own
+// reasons (STICKY, FOCUSED) and our two atoms are dropped with it — verified
+// with xprop, which showed only ABOVE, STICKY and FOCUSED on a live panel while
+// this file had been setting all three since the first commit.
+//
+// EWMH is explicit that a mapped window's state is changed by sending
+// _NET_WM_STATE to the ROOT window, not by writing the property, so that is
+// what this does. _NET_WM_STATE_ADD is 1.
+uint64_t quick_x11_skip_taskbar(uint64_t wid) {
+    xcb_connection_t *c = q_conn();
+    if (!c || wid == 0) return 0;
+    xcb_screen_t *scr = q_screen(c);
+    if (!scr) return 0;
+
+    xcb_atom_t state = q_atom(c, "_NET_WM_STATE");
+    xcb_atom_t no_task = q_atom(c, "_NET_WM_STATE_SKIP_TASKBAR");
+    xcb_atom_t no_pager = q_atom(c, "_NET_WM_STATE_SKIP_PAGER");
+    if (state == XCB_ATOM_NONE || no_task == XCB_ATOM_NONE || no_pager == XCB_ATOM_NONE) return 0;
+
+    // Both atoms in one message: _NET_WM_STATE carries two properties in
+    // data[1] and data[2] precisely so a pair can be toggled atomically.
+    xcb_client_message_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = (xcb_window_t)wid;
+    ev.type = state;
+    ev.data.data32[0] = 1;            // _NET_WM_STATE_ADD
+    ev.data.data32[1] = no_task;
+    ev.data.data32[2] = no_pager;
+    ev.data.data32[3] = 2;            // source indication: pager
+    ev.data.data32[4] = 0;
+
+    xcb_send_event(
+        c, 0, scr->root,
+        XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+        (const char *)&ev);
+    xcb_flush(c);
+    return 1;
 }
 
 // Moves the panel to `(x, y)`, raises it, and demands keyboard focus.

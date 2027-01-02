@@ -16,6 +16,9 @@ pub extern service X11 {
     fn screen_size(mut out: [i32]) -> u64 = "quick_x11_screen_size"
     /// 1 when `wid` is the window the WM currently considers active.
     fn is_active(wid: u64) -> u64 = "quick_x11_is_active"
+    /// Re-asserts SKIP_TASKBAR/SKIP_PAGER on the mapped window, so the panel
+    /// stays out of the dash and the window switcher.
+    fn skip_taskbar(wid: u64) -> u64 = "quick_x11_skip_taskbar"
     /// Clips the window to a rounded rectangle. Re-applies only on a geometry
     /// change, so it is cheap to call every turn.
     fn round_corners(wid: u64, radius: u64) -> u64 = "quick_x11_round"
@@ -968,6 +971,11 @@ fn run_daemon() -> u8
             if present_ticks < 2u8 {
                 present_ticks += 1u8
                 place(wid, state.log)
+                // Sent on the same two frames as `place`, because the state is
+                // only rewritten over when the window is (re)mapped, and a
+                // client message before the map would be applied and then lost
+                // with everything else mutter resets.
+                let _ = quick.X11.skip_taskbar(wid)
             }
             // The panel grows as results arrive, so the clip has to follow the
             // window. The SHAPE request itself is skipped unless the geometry

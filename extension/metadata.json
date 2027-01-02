@@ -1,0 +1,8 @@
+{
+  "uuid": "quick@chwaleed.github.io",
+  "name": "quick launcher",
+  "description": "Top-bar button for the quick launcher: open it, change its shortcut, start it at login, or quit it. GNOME Shell has had no system tray since 3.26, so a panel button is the only way an app gets an icon up here.",
+  "shell-version": ["45", "46", "47", "48"],
+  "settings-schema": "org.gnome.shell.extensions.quick",
+  "url": "https://github.com/chwaleed/quick-search-blood"
+}

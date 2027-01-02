@@ -1,0 +1,25 @@
+<!--
+  The launcher's icon: a magnifier over a rounded panel, drawn to read at 16px
+  in the GNOME top bar as well as at 256px in a file manager.
+
+  Monochrome and built from `currentColor` so the top-bar button inherits the
+  shell's own foreground colour and stays legible in both light and dark. A
+  coloured icon up there looks wrong next to the stock symbolic ones.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
+  <!--
+    The panel: a rounded rectangle echoing the search field itself. Drawn as an
+    outline rather than a fill so the magnifier stays readable on top of it at
+    small sizes, where a filled panel turns the whole glyph into a blob.
+  -->
+  <path
+    d="M2.75 2.5h10.5A1.75 1.75 0 0 1 15 4.25v7.5A1.75 1.75 0 0 1 13.25 13.5H2.75A1.75 1.75 0 0 1 1 11.75v-7.5A1.75 1.75 0 0 1 2.75 2.5Zm0 1.25a.5.5 0 0 0-.5.5v7.5a.5.5 0 0 0 .5.5h10.5a.5.5 0 0 0 .5-.5v-7.5a.5.5 0 0 0-.5-.5Z"
+    opacity="0.45"/>
+  <!--
+    The magnifier: circle plus handle. The handle is a rounded capsule rather
+    than a stroked line, so it keeps its weight when the renderer snaps it to
+    the pixel grid at 16px.
+  -->
+  <path
+    d="M7.05 4.9a2.85 2.85 0 0 1 2.26 4.59l1.6 1.6a.625.625 0 1 1-.884.884l-1.6-1.6A2.85 2.85 0 1 1 7.05 4.9Zm0 1.25a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z"/>
+</svg>

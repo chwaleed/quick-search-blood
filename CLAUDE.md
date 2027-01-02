@@ -105,6 +105,28 @@ view nodes and `ui` already shapes all text on the CPU. What it buys is that it
 works with no GPU and that a software device cannot be lost — which is the
 daemon's one observed crash. `gpu` opts back into hardware.
 
+## Top-bar button (GNOME Shell extension)
+
+`extension/` is a GNOME Shell extension, installed by `quick install` into
+`~/.local/share/gnome-shell/extensions/quick@chwaleed.github.io`. It exists
+because **GNOME has had no system tray since 3.26** — an application cannot put
+an icon in the top bar by itself. StatusNotifierItem needs a third-party
+extension *and* a D-Bus service in the app; a panel button needs neither.
+
+The menu is a front end for `systemctl --user`, not a second source of truth:
+Open runs `<exe> toggle`, Quit/Start is `stop`/`start quick.service`, and
+"Start at login" is `enable`/`disable`. State is read when the menu opens, not
+polled.
+
+`prefs.js` edits the shortcut **in GNOME's own custom-keybinding record** (the
+dconf path `quick.install` writes), not in the extension's schema — so it and
+the Settings app always agree. The extension's own schema holds only `exe-path`.
+
+On X11 the shell only scans for extensions at startup, so `gnome-extensions
+enable` answers "does not exist" right after install. The uuid is therefore
+written straight into `org.gnome.shell enabled-extensions`, and the button
+appears after a shell restart (log out/in, or Alt+F2 → `r`).
+
 ## Commands
 
 ```sh

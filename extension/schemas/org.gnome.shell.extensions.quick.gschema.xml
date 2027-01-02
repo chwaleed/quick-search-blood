@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <!--
+    Only the binary path lives here. The shortcut deliberately does NOT: it is
+    a GNOME custom keybinding owned by gnome-settings-daemon, and keeping a
+    second copy would let the UI and the keyboard disagree. See prefs.js.
+  -->
+  <schema id="org.gnome.shell.extensions.quick"
+          path="/org/gnome/shell/extensions/quick/">
+    <key name="exe-path" type="s">
+      <default>''</default>
+      <summary>Absolute path of the quick binary</summary>
+      <description>
+        Written by `quick install`. The panel button runs "$exe-path toggle";
+        when empty it falls back to "quick" on $PATH.
+      </description>
+    </key>
+  </schema>
+</schemalist>
