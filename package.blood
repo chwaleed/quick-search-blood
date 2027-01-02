@@ -11,7 +11,12 @@ Package {
     // managed window, so mutter decorates it. `x11_panel.c` strips the
     // decorations and demands activation. See its header comment.
     ffi: .Some { value: Ffi {
-        symbols: ["quick_x11_*"]
+        // `setenv` is libc, not ours: `quick.render` points the Vulkan loader at
+        // a software driver, and the loader only reads its environment when the
+        // instance is created — so the value has to be written inside the
+        // process, before `ui.WindowHost` is provided. `std.sys.Env` is
+        // read-only, so this is the binding that does it.
+        symbols: ["quick_x11_*", "setenv"]
         linux: Link {
             c_sources: ["x11_panel.c"]
             c_flags: ["-std=c23"]

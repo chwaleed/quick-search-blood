@@ -1,0 +1,222 @@
+/// Which Vulkan device `pkg/ui` renders on, chosen by the binary itself.
+///
+/// `ui` has no CPU backend: it renders through wgpu/Vulkan or it builds a stub
+/// renderer and `ui.run` returns 2. So "use the CPU" means pointing the Vulkan
+/// loader at a *software* driver — Mesa's lavapipe — rather than at a physical
+/// GPU. Measured on this machine, a software device draws the panel in exactly
+/// the same time as a discrete RTX 2050 (open 25ms vs 26ms, keystrokes
+/// 1.7-2.6ms either way), because the panel is ~67 view nodes and all the text
+/// shaping already happens on the CPU inside `ui`.
+///
+/// What it buys is not speed, it is *working everywhere*:
+///
+///   - A machine with no GPU, no proprietary driver, or a headless/VM session
+///     still gets a panel instead of exit code 2.
+///   - A software device cannot be lost. The daemon's observed crash is a
+///     wgpu `Parent device is lost` abort inside `wgpuSurfaceGetCurrentTexture`
+///     — an error only a real driver can raise, when it resets, power-gates or
+///     otherwise drops the device out from under a long-lived surface. A
+///     launcher holds its device idle for hours between uses, which is the
+///     worst possible shape for that.
+///   - On a hybrid laptop it stops pinning the discrete GPU. Measured: 198 MiB
+///     of dedicated VRAM held 24/7 to display ten rows of text.
+///
+/// The choice is applied with `setenv` before the Vulkan instance exists. That
+/// has to happen inside the process rather than in a service file or a wrapper
+/// script, or everyone who clones this repo inherits whatever their loader
+/// picks by default — which on this machine is the discrete GPU.
+namespace quick.render
+
+/// `setenv(3)`. The Vulkan loader reads its environment when the instance is
+/// created, so a value written here is seen as long as it lands before
+/// `ui.app.Runner.open`.
+///
+/// Bound directly rather than through `std.sys.Env`, which is read-only; this
+/// is the same `extern service` shape Blood's own standard-library tests use.
+/// A bare `str` cannot cross the C ABI, so both arguments are `CStr`: the
+/// names are `c"..."` statics and the value is built in a local arena.
+@target(os = "linux", os = "macos")
+pub extern service Libc {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// What `QUICK_RENDERER` asks for.
+@derive(Eq, Show, Copy)
+pub enum Mode {
+    /// Prefer a software device, fall back to whatever the loader picks.
+    Auto
+    /// Insist on a software device; say so loudly if there is none.
+    Cpu
+    /// Touch nothing and let the loader choose, discrete GPU included.
+    Gpu
+}
+
+/// Unknown values mean `Auto`: a typo in an env var must not hand someone the
+/// crash-prone path, and `Auto` is the safe end of this choice.
+pub fn mode_of(name: str) -> Mode {
+    match std.text.ascii_lower_str(name.trim()) {
+        "cpu" => .Cpu
+        "software" => .Cpu
+        "llvmpipe" => .Cpu
+        "lavapipe" => .Cpu
+        "gpu" => .Gpu
+        "hardware" => .Gpu
+        _ => .Auto
+    }
+}
+
+/// Manifest directories the Vulkan loader searches, in its own precedence
+/// order. Built by interpolation rather than `std.path.join` so this stays
+/// usable from a `--engine vm` test.
+pub fn icd_dirs(home: str, xdg_data_home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !xdg_data_home.is_empty() {
+        out.push("${xdg_data_home}/vulkan/icd.d")
+    } else if !home.is_empty() {
+        out.push("${home}/.local/share/vulkan/icd.d")
+    }
+    out.push("/etc/vulkan/icd.d")
+    out.push("/usr/local/share/vulkan/icd.d")
+    out.push("/usr/share/vulkan/icd.d")
+    out
+}
+
+/// Whether `name` is a lavapipe manifest.
+///
+/// The filename is not fixed: Debian ships `lvp_icd.x86_64.json`, others ship
+/// a bare `lvp_icd.json`, and an arm64 box ships `lvp_icd.aarch64.json`. So
+/// this matches the stem and the extension and ignores the architecture in
+/// between rather than listing the spellings.
+pub fn is_software_icd(name: str) -> bool {
+    name.starts_with("lvp_icd") && name.ends_with(".json")
+}
+
+/// Full path of a lavapipe manifest, or `""` when the system has none.
+pub fn find_software_icd(dirs: [str]) -> str needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let dir = dirs[i]
+        i += 1u64
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let j: u64 = 0u64
+        while j < entries.len() {
+            let name = entries[j].name.clone()
+            j += 1u64
+            if is_software_icd(name) { return "${dir}/${name}" }
+        }
+    }
+    ""
+}
+
+/// Picks a renderer and tells the loader about it.
+///
+/// Returns a line for the log describing what was chosen and why; the caller
+/// logs it rather than this printing, so the decision is visible at `INFO`
+/// alongside everything else the daemon did at startup.
+pub fn select(mode: Mode, home: str, xdg: str) -> str needs { std.sys.Fs, Libc } {
+    if mode is .Gpu {
+        return "renderer: hardware, as asked (QUICK_RENDERER=gpu); a device reset or power-gate will abort the daemon"
+    }
+    let dirs = icd_dirs(home, xdg)
+    let icd = find_software_icd(dirs.view_of())
+    if icd.is_empty() {
+        if mode is .Cpu {
+            return "renderer: QUICK_RENDERER=cpu asked for software rendering, but no lavapipe ICD is installed (look for mesa-vulkan-drivers / vulkan-swrast); falling back to hardware"
+        }
+        return "renderer: no software ICD found, using whatever the Vulkan loader picks"
+    }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(icd.clone()) ?? return "renderer: ICD path is not usable as a C string; using whatever the loader picks"
+        // Both spellings: `VK_DRIVER_FILES` is the current one, `VK_ICD_FILENAMES`
+        // is what loaders older than 1.3.207 read. Setting both costs nothing and
+        // means one binary behaves the same across distro vintages.
+        let a = Libc.setenv(c"VK_DRIVER_FILES", path, 1i32)
+        let b = Libc.setenv(c"VK_ICD_FILENAMES", path, 1i32)
+        if a != 0i32 || b != 0i32 {
+            return "renderer: could not set the Vulkan driver path (setenv failed); using whatever the loader picks"
+        }
+    }
+    "renderer: software (${icd})"
+}
+
+test "a renderer name parses in any case, and a typo is not the risky option" {
+    assert mode_of("cpu") == Mode.Cpu
+    assert mode_of("CPU") == Mode.Cpu
+    assert mode_of(" software ") == Mode.Cpu
+    assert mode_of("llvmpipe") == Mode.Cpu
+    assert mode_of("lavapipe") == Mode.Cpu
+    assert mode_of("gpu") == Mode.Gpu
+    assert mode_of("hardware") == Mode.Gpu
+    // Anything else, including empty, is Auto — never Gpu.
+    assert mode_of("") == Mode.Auto
+    assert mode_of("vulkan") == Mode.Auto
+    assert mode_of("nvidia") == Mode.Auto
+}
+
+test "a lavapipe manifest is recognised whatever its architecture suffix" {
+    assert is_software_icd("lvp_icd.json")
+    assert is_software_icd("lvp_icd.x86_64.json")
+    assert is_software_icd("lvp_icd.aarch64.json")
+    // And nothing else is.
+    assert !is_software_icd("nvidia_icd.json")
+    assert !is_software_icd("intel_icd.json")
+    assert !is_software_icd("radeon_icd.json")
+    assert !is_software_icd("lvp_icd.json.bak")
+    assert !is_software_icd("")
+}
+
+test "the loader's directories are searched most-specific first" {
+    let d = icd_dirs("/home/u", "")
+    assert d[0] == "/home/u/.local/share/vulkan/icd.d"
+    assert d[d.len() - 1u64] == "/usr/share/vulkan/icd.d"
+    // XDG_DATA_HOME wins over the default when it is set.
+    let x = icd_dirs("/home/u", "/custom/data")
+    assert x[0] == "/custom/data/vulkan/icd.d"
+    // With no home at all the system paths are still searched.
+    let n = icd_dirs("", "")
+    assert n.len() == 3u64
+    assert n[0] == "/etc/vulkan/icd.d"
+}
+
+test "a software icd is found wherever it lives" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/share/vulkan/icd.d")?
+        std.sys.write_text("/usr/share/vulkan/icd.d/nvidia_icd.json", "{}")?
+        std.sys.write_text("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "{}")?
+        let dirs = icd_dirs("", "")
+        assert find_software_icd(dirs.view_of()) == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    }
+}
+
+test "no software icd reports nothing rather than guessing a path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/share/vulkan/icd.d")?
+        std.sys.write_text("/usr/share/vulkan/icd.d/nvidia_icd.json", "{}")?
+        let dirs = icd_dirs("", "")
+        assert find_software_icd(dirs.view_of()) == ""
+    }
+}
+
+test "a missing directory is skipped instead of failing the search" {
+    provide { std.sys.MemFs } {
+        // Nothing exists at all; every listed directory fails to open.
+        let dirs = icd_dirs("/nope", "")
+        assert find_software_icd(dirs.view_of()) == ""
+    }
+}
+
+test "asking for the gpu explicitly changes nothing and says so" {
+    provide { std.sys.MemFs, Libc } {
+        let why = select(.Gpu, "/home/u", "")
+        assert why.contains("hardware")
+        assert why.contains("abort")
+    }
+}
+
+test "asking for cpu without lavapipe installed explains what to install" {
+    provide { std.sys.MemFs, Libc } {
+        let why = select(.Cpu, "/home/u", "")
+        assert why.contains("no lavapipe ICD")
+        assert why.contains("mesa-vulkan-drivers")
+    }
+}

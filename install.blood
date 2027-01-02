@@ -82,11 +82,33 @@ pub fn valid_exe(exe: str) -> bool {
     // backslash is the same failure with no apostrophe involved — `\q` in
     // `/home/u/a\quick` is an invalid key-file escape and kills `Exec` just
     // as dead.
+    // `"` joins them: the gsettings `command` value is a GVariant, and the
+    // shell-quoted command has to be wrapped in GVariant double quotes to be
+    // parsed as one string. A `"` inside the path would close that wrapper.
     !exe.is_empty()
         && !exe.contains("\n")
         && !exe.contains("\r")
         && !exe.contains("'")
         && !exe.contains("\\")
+        && !exe.contains("\"")
+}
+
+/// The `command` value for the gsettings keybinding.
+///
+/// `gsettings set` parses its value as a **GVariant**, not as a plain string.
+/// So a bare `'/path/quick' toggle` is read as the quoted string `/path/quick`
+/// followed by stray input, and gsettings refuses it:
+///
+///     expected end of input:
+///       '/home/u/quick' toggle
+///                       ^
+///
+/// which made `quick install` exit 1 on every machine whose path reached this
+/// line. The whole shell-quoted command therefore goes inside GVariant double
+/// quotes; gsd stores it verbatim and shell-parses it later, so the inner
+/// single quotes are what make a path with a space work.
+pub fn command_value(exe: str) -> str {
+    "\"${shell_quote(exe)} toggle\""
 }
 
 /// The key name of a chord: everything after the last `>`, trimmed of the
@@ -150,6 +172,26 @@ pub fn choose_binding(existing: [str]) -> str {
     BINDING.clone()
 }
 
+/// The systemd user unit that starts the daemon and, crucially, restarts it.
+///
+/// This replaces the autostart `.desktop`, which has no restart policy: the
+/// daemon's observed failure is a `SIGABRT` out of wgpu, and under `.desktop`
+/// that meant the launcher was simply gone for the rest of the session — every
+/// later Ctrl+Space printed "no daemon running" and put nothing on screen. That
+/// is what "it keeps crashing" actually looked like.
+///
+/// systemd is assumed rather than detected: this launcher already requires
+/// GNOME and `gsettings` for its hotkey, and there is no GNOME session without
+/// systemd. `StartLimitBurst` keeps a daemon that cannot start at all from
+/// spinning forever instead of failing visibly.
+pub fn unit_body(exe: str) -> str {
+    "[Unit]\nDescription=quick — Spotlight-style launcher\nPartOf=graphical-session.target\nAfter=graphical-session.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart=${shell_quote(exe)} daemon\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=graphical-session.target\n"
+}
+
+pub fn unit_path(home: str) -> str {
+    "${home}/.config/systemd/user/quick.service"
+}
+
 /// The autostart entry that starts the daemon at login.
 pub fn autostart_body(exe: str) -> str {
     "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${shell_quote(exe)} daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n"
@@ -208,7 +250,7 @@ pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.En
         std.sys.Stdio.eprintln("quick: refusing to install: executable path is empty or contains a newline")
         return false
     }
-    let command = "${shell_quote(exe)} toggle"
+    let command = command_value(exe)
 
     let rivals = rival_bindings()
     let binding = choose_binding(rivals.view_of())
@@ -237,13 +279,35 @@ pub fn install(exe: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.En
             return false
         }
     }
-    let path = autostart_path(home)
-    let _ = try { std.sys.write_text(path, autostart_body(exe))? } catch {
+    // The supervised unit is what actually starts the daemon. The autostart
+    // entry is deliberately NOT written alongside it: both would start a
+    // daemon, the second would find the pidfile taken, and Ctrl+Space would
+    // reach whichever one wrote it last.
+    let unit_dir = "${home}/.config/systemd/user"
+    let _ = try { std.sys.Fs.make_dir_all(unit_dir)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("quick: could not write ${path}")
+            std.sys.Stdio.eprintln("quick: could not create ${unit_dir}")
             return false
         }
     }
+    let unit = unit_path(home)
+    let _ = try { std.sys.write_text(unit, unit_body(exe))? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quick: could not write ${unit}")
+            return false
+        }
+    }
+    // A stale autostart entry from an earlier install would start a second,
+    // unsupervised daemon at the next login.
+    let old = autostart_path(home)
+    let stale = try { std.sys.Fs.exists(old)? } catch { std.sys.IoError { .. } => false }
+    if stale {
+        let _ = try { std.sys.Fs.remove(old)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not remove the old autostart entry ${old}; it may start a second daemon")
+        }
+    }
+    if !gsettings(["systemctl", "--user", "daemon-reload"]) { return false }
+    if !gsettings(["systemctl", "--user", "enable", "--now", "quick.service"]) { return false }
     true
 }
 
@@ -254,6 +318,20 @@ pub fn uninstall() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
     let ok = gsettings(["gsettings", "set", SCHEMA, "custom-keybindings", pruned])
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() { return ok }
+    // Stop and forget the unit before removing it, or systemd keeps a
+    // dangling enablement symlink and reports the unit as not-found-but-enabled.
+    let unit = unit_path(home)
+    let had_unit = try { std.sys.Fs.exists(unit)? } catch { std.sys.IoError { .. } => false }
+    if had_unit {
+        let _ = gsettings(["systemctl", "--user", "disable", "--now", "quick.service"])
+        let _ = try { std.sys.Fs.remove(unit)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quick: could not remove ${unit}")
+                return false
+            }
+        }
+        let _ = gsettings(["systemctl", "--user", "daemon-reload"])
+    }
     let path = autostart_path(home)
     // exists() first: removing a file that was never written is not a failure,
     // and treating it as one would make a clean uninstall exit nonzero.
@@ -298,6 +376,41 @@ test "pruning the only entry yields an empty list" {
     assert pruned_list("['${KEY_PATH}']", KEY_PATH) == "@as []"
     // Already absent, so nothing changes.
     assert pruned_list("@as []", KEY_PATH) == "@as []"
+}
+
+test "the keybinding command is a parseable gvariant, not a bare shell string" {
+    // Regression: `'${exe}' toggle` is a GVariant *string followed by junk*, so
+    // `gsettings set` answered "expected end of input" and `quick install`
+    // exited 1 on every machine. Verified against real gsettings.
+    let v = command_value("/usr/bin/quick")
+    assert v.starts_with("\"")
+    assert v.ends_with("\"")
+    assert v == "\"'/usr/bin/quick' toggle\""
+    // The inner single quotes are what survive into g_shell_parse_argv, so a
+    // path with a space still runs as one argv entry.
+    assert command_value("/home/u/My Tools/quick") == "\"'/home/u/My Tools/quick' toggle\""
+}
+
+test "a quote in the path is refused rather than breaking the gvariant" {
+    assert !valid_exe("/home/u/we\"ird/quick")
+    assert valid_exe("/home/u/fine/quick")
+}
+
+test "the unit restarts the daemon instead of leaving the launcher dead" {
+    let u = unit_body("/usr/bin/quick")
+    assert u.contains("ExecStart='/usr/bin/quick' daemon")
+    // The whole point: a SIGABRT out of wgpu must cost a second, not a session.
+    assert u.contains("Restart=always")
+    assert u.contains("RestartSec=1")
+    // And a daemon that cannot start at all must fail visibly, not spin.
+    assert u.contains("StartLimitBurst=5")
+    assert u.contains("WantedBy=graphical-session.target")
+    assert unit_path("/home/x") == "/home/x/.config/systemd/user/quick.service"
+}
+
+test "a path with a space survives the unit file too" {
+    // Same hazard as the autostart Exec=: systemd splits ExecStart on spaces.
+    assert unit_body("/home/u/My Tools/quick").contains("ExecStart='/home/u/My Tools/quick' daemon")
 }
 
 test "the autostart entry launches the daemon and stays hidden" {

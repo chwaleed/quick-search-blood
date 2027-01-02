@@ -86,6 +86,20 @@ keystroke lands under 1 ms and whole-ms timing reports every one as `0ms`.
 whether the `Parent device is lost` abort goes away without them; see the GPU
 note above.
 
+## Rendering
+
+`QUICK_RENDERER=auto|cpu|gpu` (default `auto`). `quick.render` points the Vulkan
+loader at Mesa's **lavapipe** software driver before `ui.WindowHost` is
+provided — the loader reads its environment only at instance creation, so this
+has to happen in-process, not in a wrapper script, or anyone who clones the
+repo inherits whatever their loader picks.
+
+Measured: software renders the panel in the same time as the discrete GPU
+(open 25ms vs 26ms; keystrokes 1.7-2.6ms either way), because the panel is ~67
+view nodes and `ui` already shapes all text on the CPU. What it buys is that it
+works with no GPU and that a software device cannot be lost — which is the
+daemon's one observed crash. `gpu` opts back into hardware.
+
 ## Commands
 
 ```sh

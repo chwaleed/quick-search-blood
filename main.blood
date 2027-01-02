@@ -1171,9 +1171,20 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let cmd = if args.len() > 0u64 { args[0] } else { "daemon" }
         match cmd {
-            "daemon" => provide { ui.WindowHost, std.sys.Signals.Live, quick.X11 } {
-                write_pid()
-                try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
+            "daemon" => provide { quick.render.Libc } {
+                // Before `ui.WindowHost` is provided, because providing it is
+                // what creates the Vulkan instance, and the loader reads its
+                // environment exactly once at that moment.
+                let why = quick.render.select(
+                    quick.render.mode_of(std.sys.Env.var("QUICK_RENDERER") ?? ""),
+                    std.sys.Env.var("HOME") ?? "",
+                    std.sys.Env.var("XDG_DATA_HOME") ?? "",
+                )
+                provide { ui.WindowHost, std.sys.Signals.Live, quick.X11 } {
+                    write_pid()
+                    std.sys.Stdio.eprintln("quick: ${why}")
+                    try { run_daemon()? } catch { std.sys.IoError { .. } => 1u8 }
+                }
             }
             "toggle" => if toggle() { 0u8 } else {
                 // The user-visible symptom of a crashed daemon: the hotkey runs
