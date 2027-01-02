@@ -43,17 +43,41 @@ jobs:
           sudo cp -r /tmp/wgpu/include/webgpu /usr/local/include/
           sudo cp /tmp/wgpu/lib/libwgpu_native.so /tmp/wgpu/lib/libwgpu_native.a /usr/local/lib/
 
+      # Pinned, not "latest". `package.lock` pins every dependency to the tag
+      # matching the toolchain that wrote it, so a newer compiler rejects the
+      # lock outright:
+      #
+      #   error: package.lock: `fuzzy` exceeds its package.blood edge:
+      #   the ref pin (expected refs/tags/v0.0.30 for toolchain 0.0.30;
+      #   run blood pkg update)
+      #
+      # which is what started failing here the moment 0.0.30 shipped, on
+      # commits that had not touched any dependency. Bump this and
+      # `package.lock` together, via `blood pkg update`, as a deliberate change.
       - name: Install Blood
+        env:
+          BLOOD_VERSION: 0.0.28
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Confirm the pinned toolchain
+        run: |
+          blood -V
+          blood -V | grep -q "blood $BLOOD_VERSION " \
+            || { echo "::error::expected Blood $BLOOD_VERSION, got $(blood -V)"; exit 1; }
+        env:
+          BLOOD_VERSION: 0.0.28
 
       - name: Cache the Blood store
         uses: actions/cache@v4
         with:
           path: ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ hashFiles('package.lock') }}
-          restore-keys: blood-${{ runner.os }}-
+          # The toolchain version is part of the key: the store is keyed by
+          # compiler vintage, so a pin bump must not restore a store built by
+          # the previous one.
+          key: blood-${{ runner.os }}-0.0.28-${{ hashFiles('package.lock') }}
+          restore-keys: blood-${{ runner.os }}-0.0.28-
 
       - name: Check
         run: blood check
