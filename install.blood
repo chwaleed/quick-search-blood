@@ -382,25 +382,34 @@ priv fn install_desktop(exe: str, home: str) needs { std.sys.Process, std.sys.Fs
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("quick: could not write ${desktop_path(home)}")
     }
 
-    // The icon is shipped beside the binary rather than embedded, so it can be
-    // edited without a rebuild.
-    let src = "${repo_dir(exe)}/assets/quick.svg"
-    let svg = try { std.sys.Fs.read_text(src)? } catch {
+    // Two DIFFERENT drawings, not one file copied twice.
+    //
+    // The app icon is a full-colour squircle for the app grid and the
+    // repository; the symbolic is the same mark redrawn on a 16px grid in
+    // GNOME's `#bebebe`, which is the grey GTK substitutes when it recolours a
+    // symbolic icon to match the panel foreground. Shipping the colour icon
+    // under the `-symbolic` name is what made the top-bar button render as a
+    // black square: nothing recoloured it, and its own `currentColor` had
+    // nothing to inherit.
+    copy_icon("${repo_dir(exe)}/assets/quick.svg", icon_path(home))
+    copy_icon("${repo_dir(exe)}/assets/quick-symbolic.svg", symbolic_icon_path(home))
+    let _ = gsettings(["gtk-update-icon-cache", "-f", "-t", "${home}/.local/share/icons/hicolor"])
+}
+
+/// Copies one shipped icon into the theme. Cosmetic, so a missing source
+/// warns and continues rather than failing the install.
+priv fn copy_icon(src: str, dst: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let svg = try { std.sys.Fs.read_text(src.clone())? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("quick: no icon at ${src}; the top-bar button falls back to a stock search icon")
+            std.sys.Stdio.eprintln("quick: no icon at ${src}; falling back to a stock search icon")
             return
         }
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("quick: ${src} is not valid UTF-8; skipping the icon")
+            std.sys.Stdio.eprintln("quick: ${src} is not valid UTF-8; skipping it")
             return
         }
     }
-    // Twice, under two names: `Icon=quick` resolves in `scalable/apps`, while
-    // the panel button asks for `quick-symbolic`, which the shell only
-    // recolours if it is found in a `symbolic` directory.
-    write_icon(icon_path(home), svg.clone())
-    write_icon(symbolic_icon_path(home), svg.clone())
-    let _ = gsettings(["gtk-update-icon-cache", "-f", "-t", "${home}/.local/share/icons/hicolor"])
+    write_icon(dst, svg)
 }
 
 priv fn write_icon(path: str, body: str) needs { std.sys.Fs, std.sys.Stdio } {

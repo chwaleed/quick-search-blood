@@ -1,3 +1,5 @@
+<img src="docs/media/icon.png" alt="" width="104" align="left">
+
 # quick
 
 A Spotlight-style launcher for GNOME on X11.

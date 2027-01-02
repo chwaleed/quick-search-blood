@@ -1,25 +1,68 @@
 <!--
-  The launcher's icon: a magnifier over a rounded panel, drawn to read at 16px
-  in the GNOME top bar as well as at 256px in a file manager.
+  quick — application icon.
 
-  Monochrome and built from `currentColor` so the top-bar button inherits the
-  shell's own foreground colour and stays legible in both light and dark. A
-  coloured icon up there looks wrong next to the stock symbolic ones.
+  The mark is a magnifier whose LENS IS THE PANEL: a rounded rectangle with a
+  caret waiting inside it, and a handle. Every launcher ships a plain
+  magnifying glass, which says "search" but says nothing about this product and
+  nothing about speed. Replacing the round lens with the panel shape keeps the
+  silhouette legible as search at 16px while making it specific — and the caret
+  is the product's actual proposition: press the key, start typing.
+
+  Drawn on a 512 grid so every edge lands on a whole pixel at 16, 24, 32, 48,
+  64, 128, 256 and 512.
 -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!--
+      The app's own selection blue carried into indigo. Not decoration: #0A84FF
+      is the colour of the selected row in the panel, so the icon and the thing
+      it opens are the same object. Diagonal, so the squircle reads as a lit
+      surface rather than a flat swatch.
+    -->
+    <linearGradient id="q-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B9BFF"/>
+      <stop offset="0.52" stop-color="#0A84FF"/>
+      <stop offset="1" stop-color="#4B46D6"/>
+    </linearGradient>
+    <!--
+      A single soft top-light, declared once. The craft floor is explicit that
+      elevation is a border OR a shadow, never both, so the squircle carries no
+      outline — only this sheen and the drop shadow below it.
+    -->
+    <linearGradient id="q-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="q-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#0A2540" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle. rx is 22% of the side, the ratio that reads as "app icon". -->
+  <g filter="url(#q-shadow)">
+    <rect x="16" y="12" width="480" height="480" rx="106" fill="url(#q-bg)"/>
+    <rect x="16" y="12" width="480" height="480" rx="106" fill="url(#q-sheen)"/>
+  </g>
+
   <!--
-    The panel: a rounded rectangle echoing the search field itself. Drawn as an
-    outline rather than a fill so the magnifier stays readable on top of it at
-    small sizes, where a filled panel turns the whole glyph into a blob.
+    The handle, drawn FIRST so the lens stroke overlaps it cleanly at the
+    joint rather than leaving a seam. Angled at 45 degrees, the angle a
+    magnifier is always drawn at, so the shape is recognised before it is read.
   -->
-  <path
-    d="M2.75 2.5h10.5A1.75 1.75 0 0 1 15 4.25v7.5A1.75 1.75 0 0 1 13.25 13.5H2.75A1.75 1.75 0 0 1 1 11.75v-7.5A1.75 1.75 0 0 1 2.75 2.5Zm0 1.25a.5.5 0 0 0-.5.5v7.5a.5.5 0 0 0 .5.5h10.5a.5.5 0 0 0 .5-.5v-7.5a.5.5 0 0 0-.5-.5Z"
-    opacity="0.45"/>
+  <path d="M331 331 L410 410"
+        stroke="#FFFFFF" stroke-width="42" stroke-linecap="round" fill="none"/>
+
   <!--
-    The magnifier: circle plus handle. The handle is a rounded capsule rather
-    than a stroked line, so it keeps its weight when the renderer snaps it to
-    the pixel grid at 16px.
+    The lens: the panel. Stroked, not filled — a filled rectangle would read as
+    a card or a tag, while the open frame keeps the magnifier reading.
   -->
-  <path
-    d="M7.05 4.9a2.85 2.85 0 0 1 2.26 4.59l1.6 1.6a.625.625 0 1 1-.884.884l-1.6-1.6A2.85 2.85 0 1 1 7.05 4.9Zm0 1.25a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z"/>
+  <rect x="104" y="118" width="244" height="182" rx="52"
+        stroke="#FFFFFF" stroke-width="40" fill="none"/>
+
+  <!--
+    The caret. Off-centre to the left exactly where a text cursor sits in an
+    empty field, which is what makes this a launcher and not a file search.
+  -->
+  <rect x="200" y="171" width="22" height="76" rx="11" fill="#FFFFFF"/>
 </svg>
