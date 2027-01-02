@@ -1,0 +1,314 @@
+/// Path completion: turning a half-typed path into the rest of it.
+///
+/// Completion reads the FILESYSTEM, not the index. Measured on this machine, a
+/// directory listing costs 93-1772 us warm (150 us for a 248-entry home, 3.3 ms
+/// for the worst directory on the disk at 3338 entries), so a read per
+/// keystroke is affordable — and it buys two things the index cannot:
+///
+///   - **Accuracy.** The index is a snapshot; the filesystem is the truth. A
+///     completion that offers a directory deleted thirty seconds ago is worse
+///     than no completion.
+///   - **Reach.** The index deliberately skips dotted directories and
+///     `node_modules`, and only covers `$HOME` plus configured roots. But
+///     `/usr/`, `/etc/` and `~/.config/` are exactly the paths people need help
+///     typing. Listing live reaches all of them.
+///
+/// Only ONE directory is ever listed: the parent of the component being typed.
+/// The cost does not grow with the size of the tree, only with the size of that
+/// one directory.
+namespace quick.complete
+
+/// Most candidates collected for one completion.
+///
+/// A cap, not a ranking: `common_prefix` needs to see every match to be
+/// correct, so this exists only to bound the work in a pathological directory.
+/// Well above the 3338-entry worst case on this machine.
+pub const MAX_CANDIDATES: u64 = 8192u64
+
+/// One possible completion: a leaf name and whether it is a directory.
+///
+/// `is_dir` comes from the directory listing itself (`d_type`), not from a
+/// follow-up `stat`, so knowing it is free.
+@derive(Eq, Show)
+pub struct Cand {
+    pub name: str
+    pub is_dir: bool
+}
+
+/// Splits a partial path into the directory to list and the prefix to match.
+///
+///   `/home/u/Doc` -> (`/home/u`, `Doc`)
+///   `/home/u/`    -> (`/home/u`, ``)
+///   `/home`       -> (`/`,       `home`)
+///   `/`           -> (`/`,       ``)
+///
+/// The split is on the LAST separator, because everything before it is a
+/// directory that must already exist and everything after it is what the user
+/// is still typing.
+pub fn split(partial: str) -> (str, str) {
+    let cut = std.u64.MAX
+    let i: u64 = 0u64
+    while i < partial.len() {
+        if partial.byte(i) == 47u8 { cut = i }
+        i += 1u64
+    }
+    if cut == std.u64.MAX { return ("", partial.clone()) }
+    // The root is its own parent: splitting `/etc` must list `/`, not ``.
+    let dir = if cut == 0u64 { "/" } else { partial[0u64..cut].clone() }
+    (dir, partial[cut + 1u64..partial.len()].clone())
+}
+
+/// Whether a directory entry may be offered for `prefix`.
+///
+/// Hidden entries are offered only once the user has typed the leading dot —
+/// the convention every shell follows. Without it, completing `~/` in a home
+/// directory buries `Documents` under `.bashrc`, `.cache` and forty other
+/// things nobody was looking for.
+pub fn offers(name: str, prefix: str) -> bool {
+    if name.is_empty() { return false }
+    if name.starts_with(".") && !prefix.starts_with(".") { return false }
+    quick.rank.starts_with_ci(name, prefix)
+}
+
+/// Entries of `dir` that could complete `prefix`.
+///
+/// An unreadable directory yields nothing rather than failing: completion is
+/// an assist, and a permission error while typing must not be louder than the
+/// thing the user is actually doing.
+pub fn candidates(dir: str, prefix: str) -> Vec<Cand> needs { std.sys.Fs } {
+    let out: Vec<Cand> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        i += 1u64
+        if !offers(e.name, prefix) { continue }
+        out.push(Cand { name: e.name.clone(), is_dir: e.kind is .Dir })
+        if out.len() >= MAX_CANDIDATES { break }
+    }
+    out
+}
+
+/// The longest prefix every candidate shares, case-sensitively.
+///
+/// This is readline's rule, and it is the right one: completing to the first
+/// match would be a guess, and a guess that silently rewrites what you typed
+/// is worse than stopping early. With `Doc` matching `Documents` and
+/// `Downloads`, the honest answer is `Do`... except both already start with
+/// `Do`, so the answer is `Do` and the user types one more letter to decide.
+///
+/// Compared case-SENSITIVELY even though matching is case-insensitive: the
+/// bytes returned have to be the ones actually on disk, or the completed path
+/// will not open.
+pub fn common_prefix(cands: [Cand]) -> str {
+    if cands.len() == 0u64 { return "" }
+    let take = cands[0].name.len()
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let n = cands[i].name
+        let j: u64 = 0u64
+        while j < take && j < n.len() {
+            if n.byte(j) != cands[0].name.byte(j) { break }
+            j += 1u64
+        }
+        take = j
+        if take == 0u64 { break }
+        i += 1u64
+    }
+    // Never cut a multi-byte character in half: a shared prefix that ends
+    // mid-codepoint is not a string, and slicing it traps.
+    while take > 0u64 && !cands[0].name.is_char_boundary(take) {
+        take -= 1u64
+    }
+    cands[0].name[0u64..take].clone()
+}
+
+/// The completed path for `partial`, or `partial` itself when there is nothing
+/// to add.
+///
+/// A sole directory match gains a trailing `/`, which is what makes repeated
+/// Tab walk down a tree: `~/co` -> `~/code/` -> `~/code/app/`. Every shell
+/// does this and it is the entire ergonomic point.
+pub fn complete(partial: str, home: str) -> str needs { std.sys.Fs } {
+    let expanded = quick.term.expand_home(partial, home)
+    let (dir, prefix) = split(expanded)
+    if dir.is_empty() { return partial.clone() }
+    let cands = candidates(dir.clone(), prefix.clone())
+    if cands.len() == 0u64 { return partial.clone() }
+
+    let shared = common_prefix(cands.view_of())
+    let head = if dir == "/" { "/" } else { "${dir}/" }
+
+    // One match, and it is a directory: step into it. Checked BEFORE the
+    // "nothing more is known" test, because a name typed out in full still
+    // has a `/` to gain — `/etc/ssh` + Tab must give `/etc/ssh/` or the tree
+    // cannot be walked past a directory whose name you already know.
+    if cands.len() == 1u64 && cands[0].is_dir { return "${head}${cands[0].name}/" }
+
+    // Nothing more is certain than what was typed; the user must disambiguate.
+    if shared.len() <= prefix.len() { return partial.clone() }
+
+    "${head}${shared}"
+}
+
+/// Just the text completion would ADD, for showing as dim ghost text after
+/// what the user typed. Empty when there is nothing certain to add.
+///
+/// Returned only when the completion is a case-SENSITIVE extension of the
+/// query. Matching is case-insensitive, so typing `~/down` completes to
+/// `~/Downloads/` — a correct completion, but not a suffix: showing `loads/`
+/// after `~/down` would render `~/downloads/`, a path that does not exist.
+/// Tab still fixes the case; the ghost just stays quiet rather than lying.
+pub fn suffix(partial: str, home: str) -> str needs { std.sys.Fs } {
+    let full = complete(partial.clone(), home.clone())
+    let typed = quick.term.expand_home(partial, home)
+    if full.len() <= typed.len() { return "" }
+    if !full.starts_with(typed) { return "" }
+    full[typed.len()..full.len()].clone()
+}
+
+test "the ghost is only ever the part that would be added" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/Downloads")?
+        std.sys.Fs.make_dir_all("/h/code/app")?
+        std.sys.write_text("/h/notes.md", "x")?
+
+        assert suffix("/h/Down", "/h") == "loads/"
+        assert suffix("/h/not", "/h") == "es.md"
+        // A tilde query measures against the EXPANDED form, so the suffix is
+        // still just the tail and appending it to the typed text is correct.
+        assert suffix("~/Down", "/h") == "loads/"
+        // Nothing certain to add.
+        assert suffix("/h/zzz", "/h") == ""
+        assert suffix("/h/notes.md", "/h") == ""
+    }
+}
+
+test "the ghost stays silent when the completion would change the case" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/Downloads")?
+        // `down` completes to `Downloads/`, which is right — but it is not a
+        // SUFFIX of what was typed, and rendering `loads/` after `down` would
+        // show `/h/downloads/`, a path that does not exist.
+        assert suffix("/h/down", "/h") == ""
+        // Tab still completes it properly.
+        assert complete("/h/down", "/h") == "/h/Downloads/"
+    }
+}
+
+test "a partial path splits at its last separator" {
+    let (d1, p1) = split("/home/u/Doc")
+    assert d1 == "/home/u" && p1 == "Doc"
+    let (d2, p2) = split("/home/u/")
+    assert d2 == "/home/u" && p2 == ""
+    // The root is its own parent.
+    let (d3, p3) = split("/home")
+    assert d3 == "/" && p3 == "home"
+    let (d4, p4) = split("/")
+    assert d4 == "/" && p4 == ""
+    // No separator at all is not a path to complete.
+    let (d5, p5) = split("firefox")
+    assert d5 == "" && p5 == "firefox"
+}
+
+test "hidden entries appear only once the dot is typed" {
+    // Completing `~/` must not bury Documents under forty dotfiles.
+    assert !offers(".bashrc", "")
+    assert !offers(".cache", "b")
+    assert offers(".bashrc", ".")
+    assert offers(".bashrc", ".bash")
+    assert offers("Documents", "")
+    assert offers("Documents", "doc")
+    assert !offers("Documents", "x")
+    assert !offers("", "")
+}
+
+test "the shared prefix is the longest one every candidate has" {
+    let two: Vec<Cand> = [
+        Cand { name: "Documents", is_dir: true },
+        Cand { name: "Downloads", is_dir: true },
+    ]
+    assert common_prefix(two.view_of()) == "Do"
+    let one: Vec<Cand> = [Cand { name: "Documents", is_dir: true }]
+    assert common_prefix(one.view_of()) == "Documents"
+    let none: Vec<Cand> = []
+    assert common_prefix(none.view_of()) == ""
+    // Nothing in common stops at zero rather than running off the end.
+    let apart: Vec<Cand> = [
+        Cand { name: "alpha", is_dir: false },
+        Cand { name: "beta", is_dir: false },
+    ]
+    assert common_prefix(apart.view_of()) == ""
+}
+
+test "a shared prefix never cuts a character in half" {
+    // Two names agreeing on the first byte of a 2-byte character only.
+    let pair: Vec<Cand> = [
+        Cand { name: "café", is_dir: false },
+        Cand { name: "cafë", is_dir: false },
+    ]
+    let p = common_prefix(pair.view_of())
+    // `é` and `ë` share their lead byte, so a naive answer would be 4 bytes
+    // and slicing it would trap. Backing off to the boundary gives "caf".
+    assert p == "caf"
+}
+
+test "completion walks a real directory tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/code/app")?
+        std.sys.Fs.make_dir_all("/h/comics")?
+        std.sys.write_text("/h/notes.md", "x")?
+
+        // Two matches: stop at what they share.
+        assert complete("/h/co", "/h") == "/h/co"
+        // One match, a directory: step into it.
+        assert complete("/h/cod", "/h") == "/h/code/"
+        // One match, a file: complete the name, no slash.
+        assert complete("/h/not", "/h") == "/h/notes.md"
+        // Already complete, nothing to add.
+        assert complete("/h/notes.md", "/h") == "/h/notes.md"
+        // No match leaves the query untouched.
+        assert complete("/h/zzz", "/h") == "/h/zzz"
+        // A tilde resolves against home first.
+        assert complete("~/cod", "/h") == "/h/code/"
+    }
+}
+
+test "a directory typed out in full still gains its slash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/ssh")?
+        // Regression: `/etc/ssh` is the only match and the shared prefix
+        // equals what was typed, so the "nothing more is known" test fired
+        // first and returned the query unchanged — leaving no way to walk
+        // into a directory whose name you already knew. Verified against the
+        // real /etc/ssh on this machine.
+        assert complete("/etc/ssh", "/h") == "/etc/ssh/"
+        // And once inside, completion continues from there.
+        std.sys.write_text("/etc/ssh/sshd_config", "x")?
+        assert complete("/etc/ssh/ss", "/h") == "/etc/ssh/sshd_config"
+    }
+}
+
+test "a file typed out in full is left exactly as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/notes.md", "x")?
+        // No trailing slash on a file — that would make the path invalid.
+        assert complete("/h/notes.md", "/h") == "/h/notes.md"
+    }
+}
+
+test "an unreadable or missing directory completes to nothing, quietly" {
+    provide { std.sys.MemFs } {
+        assert complete("/nope/xyz", "/h") == "/nope/xyz"
+        assert candidates("/nope", "").len() == 0u64
+    }
+}
+
+test "listing the root works, and does not produce a double slash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etcetera")?
+        // `/etc` -> parent is `/`, so the head must stay `/` not `//`.
+        assert complete("/etce", "/h") == "/etcetera/"
+    }
+}

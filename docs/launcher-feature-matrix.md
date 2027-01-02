@@ -57,7 +57,7 @@ Stated flat, no inflation. quick is ~5,900 lines against three projects that are
 | Live filesystem watching | ✓ | n/a | *partial* (opt-in `QFileSystemWatcher`) | – | quick re-walks in full every 300 s, synchronously, only while hidden. |
 | File content search / preview | *partial* (preview, category filters) | – | – | – | |
 | Full-path matching (not just basename) | ✓ | n/a | ✓ (option) | – | quick matches basename only; the path is substituted at render time. |
-| Path browser (`~`, `/`, Tab-complete) | – | ✓ | ✓ | *partial* | A query starting `/` or `~/` matches full paths by component, over the index. No Tab-completion, and it reaches only indexed paths — not arbitrary un-indexed ones. |
+| Path browser (`~`, `/`, Tab-complete) | – | ✓ | ✓ | ✓ | A query starting `/` or `~/` matches full paths by component. Tab completes to the longest unambiguous prefix with a trailing `/` on a directory, and the remainder is shown as dim inline text. Completion reads the live filesystem, so it reaches un-indexed paths too. |
 | Files outside `$HOME` | ✓ (configurable roots) | ✓ (typed path) | ✓ (configurable roots) | ✓ | One absolute path per line in `~/.config/quick/roots`, walked with the same exclusions and the REMAINING item budget, so ten roots cannot multiply the memory ceiling. A missing root is skipped silently. |
 | Hidden / dotfiles | ✓ (option) | ✓ (on dot prefix) | ✓ (option) | – | Every dotted name is skipped, file or dir. |
 | `$PATH` binaries / run arbitrary command | *partial* (script commands, dmenu) | ✓ (`#!` shortcuts) | ✓ (`>` trigger) | *partial* | `> cmd` runs any command line in a terminal, with `dir > cmd` choosing where. `$PATH` is still not *browsed*, so a bare `htop` does not autocomplete — you type `> htop`. |

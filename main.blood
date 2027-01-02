@@ -147,6 +147,10 @@ struct State {
     trash: bool = false
     /// Set by `update`, acted on by the loop, which owns the process service.
     term_here: bool = false
+    /// The suggestion drawn after the query in dim text, or empty. Computed in
+    /// the daemon loop because it reads the filesystem, which `refresh` does
+    /// not hold — and recomputed only when the query actually changes.
+    ghost: str = ""
     poll_clip: bool = false
     /// Verbosity and the startup instant, so any function holding `State` can
     /// log without re-reading the environment. See `quick.log`.
@@ -394,6 +398,20 @@ fn fill_paths(mut s: State, q: str) {
     push_grouped_hits(mut s, picks.view_of(), best.view_of(), MAX_PER_KIND)
 }
 
+/// Recomputes the dim suggestion drawn after the query.
+///
+/// Only for a path. The box is shared with ordinary searches, and a suffix
+/// appended to `fire` would be actively wrong — that objection is why every
+/// other launcher skips inline suggestion entirely, and a confident predicate
+/// is the answer to it.
+///
+/// One directory listing, 93-1772 us measured here, and only on the keystrokes
+/// that change the query.
+fn refresh_ghost(mut s: State) needs { std.sys.Fs } {
+    let q = s.query.trim()
+    s.ghost = if quick.rank.is_path_query(q) { quick.complete.suffix(q, s.home) } else { "" }
+}
+
 /// Rebuilds the result list for the current query.
 ///
 /// Order follows the design: the calculator answer is pinned first when the
@@ -576,6 +594,7 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     quick.panel.render(
         mut v,
         s.query,
+        s.ghost,
         s.rows.view_of(),
         s.selected,
         { move t => Msg.Query { text: move t } },
@@ -602,7 +621,7 @@ fn draw(id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Enter, ui.Mods { shift: true }, .TermHere)
 }
 
-fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio, std.sys.Clock } {
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     match move msg {
         // Showing is decided by the daemon loop, which owns the watcher; all
         // this does is put the caret back in the field.
@@ -613,6 +632,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
         .Woke => cmds.focus(quick.panel.field_id())
         .Query { text } => {
             s.query = move text
+            refresh_ghost(mut s)
             // The keystroke path, timed where it actually runs. Microseconds,
             // because a narrowing keystroke on a warm index lands well under a
             // millisecond and whole-ms timing would report every one as "0ms".
@@ -648,8 +668,35 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
             s.selected = quick.panel.clamp_selection(s.selected, s.rows.len())
         }
         .Complete => {
-            // Tab fills the query with the selected title so you can keep
-            // typing from it instead of retyping what is already on screen.
+            // On a path, Tab completes the PATH, the way a shell does —
+            // not the selected row's title, which is only the basename and
+            // would throw away everything the user had typed in front of it.
+            // `~/Doc` + Tab used to give `Documents`, a path to nowhere.
+            //
+            // Done before the row check so it works with no results at all:
+            // `/usr/sh` completes to `/usr/share/` even though nothing under
+            // `/usr` is indexed.
+            if quick.rank.is_path_query(s.query.trim()) {
+                // Done here rather than signalled to the daemon loop.
+                // Mutating the query out there leaves the session clean, so
+                // the runner blocks in poll(2) and the completed path is not
+                // drawn until some unrelated event — the 2-second clipboard
+                // timer — happens to wake it. On screen that read as Tab
+                // doing nothing, while the log showed it working.
+                let before = s.query.trim().clone()
+                let after = quick.complete.complete(before.clone(), s.home)
+                if after != before {
+                    s.query = after.clone()
+                    refresh(mut s)
+                    s.log.debug("complete: \"${before}\" -> \"${after}\"")
+                } else {
+                    s.log.debug("complete: nothing more is certain for \"${before}\"")
+                }
+                refresh_ghost(mut s)
+                return
+            }
+            // Otherwise Tab fills the query with the selected title so you can
+            // keep typing from it instead of retyping what is on screen.
             if s.selected < s.rows.len() {
                 let k = s.rows[s.selected].kind
                 // Completing to a calculator answer or the web row would

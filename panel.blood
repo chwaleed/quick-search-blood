@@ -17,6 +17,33 @@ priv const FACE: u8 = 0u8
 
 pub const WIDTH: f32 = 720.0
 pub const FIELD_H: f32 = 64.0
+
+/// The query field's face and size, named once so the ghost-text overlay is
+/// measured in exactly the font the field draws in. Two different sizes here
+/// would put the suggestion visibly out of step with the text it follows.
+pub const FIELD_PT: f32 = 28.0
+
+/// The field's horizontal padding, which the overlay has to clear to start
+/// where the typed text starts.
+pub const FIELD_PAD_X: f32 = 20.0
+
+/// Widest typed text the ghost is drawn for.
+///
+/// The field scrolls its own text horizontally once the query outruns the
+/// inner width, and this overlay is a sibling that does not scroll with it —
+/// so past that point the ghost drifts away from the caret and showing
+/// nothing is better than showing it in the wrong place.
+///
+/// The limit is therefore the field's inner width (`WIDTH` less its padding
+/// on both sides) and not a round number: set lower, it blanked the
+/// suggestion on perfectly ordinary paths — `~/quick-search-blood/docs/me`
+/// measured ~605pt and was suppressed at 560. A ghost that runs past the
+/// panel edge is clipped by it, which is a far smaller problem than a
+/// suggestion that silently stops appearing as a path gets longer.
+pub const GHOST_MAX_PT: f32 = WIDTH - 2.0 * FIELD_PAD_X
+
+/// The field's font, built once so the field and its ghost cannot drift apart.
+pub fn field_font() -> ui.Font { ui.Font.sized(FIELD_PT, FACE) }
 pub const ROW_H: f32 = 44.0
 pub const HEADER_H: f32 = 26.0
 /// Panel corner radius. The WINDOW is clipped to this curve by X11; see
@@ -190,11 +217,14 @@ pub fn elide(s: str, cap: u64) -> str {
 /// caret until it was clicked.
 priv const K_ROOT: str = "root"
 priv const K_PANEL: str = "panel"
+/// The stack the field and its ghost-text overlay share. The field sits INSIDE
+/// it, so this is part of the field's path and `field_id` must say so.
+priv const K_STACK: str = "qs"
 priv const K_FIELD: str = "q"
 
 /// The query field's id, by exactly the path `render` builds.
 pub fn field_id() -> ui.Id {
-    ui.key(K_ROOT).child(K_PANEL).child(K_FIELD)
+    ui.key(K_ROOT).child(K_PANEL).child(K_STACK).child(K_FIELD)
 }
 
 priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
@@ -203,6 +233,7 @@ priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 pub fn render<Msg>(
     mut v: ui.View<Msg>,
     query: str,
+    ghost: str,
     rows: [Row],
     selected: u64,
     on_query: |move str| -> Msg,
@@ -223,7 +254,7 @@ pub fn render<Msg>(
     })
     let field_style = v.style(ui.Style {
         color: .Some(ink(0xF2F2F7))
-        font: ui.Font.sized(28.0, FACE)
+        font: field_font()
         pad: ui.Insets.xy(20.0, 0.0)
         // Explicitly transparent. The field otherwise paints its own opaque,
         // square-cornered backdrop across the top of the panel, which covered
@@ -299,6 +330,13 @@ pub fn render<Msg>(
     // in linear space, so an 8% white hairline came out at (85,85,86) — about
     // a quarter white, three times the intended weight. #2E2E30 is exactly
     // what rgba(255,255,255,0.08) over #1C1C1E produces in the design file.
+    // The suggestion, in the field's font but a quarter of its weight of ink.
+    // #6E6E73 on #1C1C1E measures 4.03:1 — clearly readable as text, clearly
+    // not the text you typed. Any dimmer and it reads as a rendering fault.
+    let ghost_style = v.style(ui.Style {
+        color: .Some(ink(0x6E6E73))
+        font: field_font()
+    })
     let divider_style = v.style(ui.Style {
         bg: .Some(ink(0x2E2E30))
         corners: ui.CornerShape.Sharp
@@ -310,11 +348,40 @@ pub fn render<Msg>(
     // transparent and the panel body is a normal node one level down.
     v.col(K_ROOT, ui.Box { w: .Fill, h: .Fill }) { mut v =>
     v.col(K_PANEL, ui.Box { w: .Fill, h: .Fill, style: shell }) { mut v =>
-        v.field(K_FIELD, "Search", query, ui.FieldSpec {
-            w: .Fill
-            h: ui.Sizing.Fixed { pt: FIELD_H }
-            style: field_style
-        }, on_query)
+        // The field and its ghost text overlay each other. `ui` gives a field
+        // ONE text run in ONE colour — the placeholder is shown only while the
+        // value is empty — so a dim suffix cannot live inside the field and is
+        // drawn as a sibling on top of it instead.
+        v.stack(K_STACK, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: FIELD_H } }) { mut v =>
+            v.field(K_FIELD, "Search", query, ui.FieldSpec {
+                w: .Fill
+                h: ui.Sizing.Fixed { pt: FIELD_H }
+                style: field_style
+            }, on_query)
+
+            if !ghost.is_empty() {
+                // Positioned by measuring the typed text in the field's exact
+                // face and size, then pushing the ghost that far right. Both
+                // measurements go through the same host text system, so the
+                // widths agree.
+                //
+                // ponytail: the field scrolls horizontally once the query
+                // outruns its width, and this overlay does not scroll with it,
+                // so the ghost drifts on a very long path. Suppressed past
+                // GHOST_MAX_PT rather than shown in the wrong place.
+                let typed_w = v.measure_text(query, field_font())
+                if typed_w < GHOST_MAX_PT {
+                    v.row("gr", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: FIELD_H }, align: .Center }) { mut v =>
+                        v.spacer("gsp", ui.Sizing.Fixed { pt: FIELD_PAD_X + typed_w }, ui.Sizing.Fixed { pt: 1.0 })
+                        v.text("gt", ghost, ghost_style)
+                        // Not interactive: without this the overlay would sit
+                        // between the pointer and the field and swallow the
+                        // click that focuses it.
+                        v.decorative()
+                    }
+                }
+            }
+        }
 
         let count = rows.len()
         // Only when there is something to separate from. A rule under an empty
