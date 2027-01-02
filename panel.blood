@@ -75,6 +75,17 @@ pub const LIST_PAD_BOTTOM: f32 = 10.0
 /// Longest subtitle kept whole. `ui` has no ellipsis primitive and
 /// `TextTrim.Cap` is a vertical metric, so a long path is elided here.
 pub const SUB_CAP: u64 = 58u64
+
+/// Longest title drawn before it is cut short.
+///
+/// The title column is the left half of a 720pt row at 15pt, so this is a
+/// little past what fits. Without a cap `ui` WRAPS a long title into a second
+/// line inside a 44pt slot: the bold matched run is positioned for a single
+/// line and lands in the gutter between the two, overprinting both, and line
+/// two collides with the next row. Two identically-named files became
+/// indistinguishable garbage. Reproduced on an ordinary `wifi` query, not just
+/// a pathological one.
+pub const TITLE_CAP: u64 = 52u64
 /// Beyond this the list scrolls rather than growing the window.
 pub const MAX_ROWS: u64 = 9u64
 
@@ -187,6 +198,26 @@ pub fn scroll_top(selected: u64, count: u64) -> u64 {
 /// an over-long subtitle simply ran past the row. A path is identified by its
 /// tail — two `notes.md` differ at the end, not at `/home/you` — so the cut is
 /// taken from the front, at a `/` where one is available.
+/// A title cut to `cap` with a trailing ellipsis, and the matched run moved to
+/// match — or dropped when the cut removed it.
+///
+/// Cut from the TAIL, the opposite of `elide`: a path is identified by its end
+/// but a title is read from its start, so `classcutlass_1_1transform…` keeps
+/// the part the user recognises.
+///
+/// Returns `(text, hit_at, hit_len)`. The run is kept only when it survives
+/// the cut whole; a half-highlighted word is worse than none, and a run that
+/// starts past the cut would otherwise be drawn off the end of the string.
+pub fn fit_title(title: str, hit_at: u64, hit_len: u64) -> (str, u64, u64) {
+    if title.len() <= TITLE_CAP { return (title.clone(), hit_at, hit_len) }
+    // Never cut a multi-byte character in half.
+    let end = TITLE_CAP
+    while end > 0u64 && !title.is_char_boundary(end) { end -= 1u64 }
+    let cut = "${title[0u64..end]}…"
+    if hit_len == 0u64 || hit_at + hit_len > end { return (cut, 0u64, 0u64) }
+    (cut, hit_at, hit_len)
+}
+
 pub fn elide(s: str, cap: u64) -> str {
     if s.len() <= cap { return s.clone() }
     // Work in bytes but cut only at `/` (ASCII) or at a UTF-8 lead byte, so a
@@ -241,8 +272,16 @@ pub fn render<Msg>(
 ) {
     // Tokens come from docs/design/panel.html, which measures every pair and
     // prints the ratio. The numbers in the comments below are from that page.
+    // Fully opaque, not 0.98.
+    //
+    // Two per cent of pass-through with no backdrop blur is the worst of both
+    // options: it does not read as translucent material, it reads as a
+    // rendering fault — and a review measured complete sentences from the
+    // window behind being legible through the panel's empty lower half.
+    // Either commit to a real Gaussian blur or commit to opacity; this is the
+    // one of those that `ui` can actually do.
     let shell = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x1C1C1E, 0.98))
+        bg: .Some(ui.Color.from_rgb(0x1C1C1E, 1.0))
         radius: DRAW_RADIUS
         // Elevation is declared once, as a shadow with a real offset and blur.
         // The old 1pt #3A3A3A border under no shadow read as a drawn outline
@@ -419,7 +458,7 @@ pub fn render<Msg>(
                     v.on_click(on_pick(i))
                     let hit = split_hit(r.title, r.hit_at, r.hit_len)
                     if hit.1.is_empty() {
-                        v.text("t", r.title, if chosen { title_sel } else { title_style })
+                        v.text("t", fit_title(r.title, 0u64, 0u64).0, if chosen { title_sel } else { title_style })
                     } else {
                         // The three runs go inside a nested row because the
                         // ROW is SpaceBetween: as loose children they would be
@@ -501,6 +540,42 @@ test "every kind has a section label" {
     assert quick.panel.Kind.section(.App) == "APPLICATIONS"
     assert quick.panel.Kind.section(.Calc) == "CALCULATOR"
     assert quick.panel.Kind.section(.Web) == "WEB SEARCH"
+}
+
+test "a long title is cut, not wrapped, and keeps its highlight when it fits" {
+    let short = "notes.md"
+    let (t1, a1, l1) = fit_title(short, 0u64, 5u64)
+    assert t1 == short && a1 == 0u64 && l1 == 5u64
+
+    // Long enough to wrap in a 44pt row slot, which is the bug: `ui` wrapped
+    // it and drew the bold run at the single-line offset, on top of both
+    // lines, while line two collided with the next row.
+    let long = "classcutlass_1_1transform_1_1threadblock_1_1something_very_long"
+    let (t2, _, _) = fit_title(long, 0u64, 0u64)
+    assert t2.len() < long.len()
+    assert t2.ends_with("…")
+
+    // A run inside the kept portion survives...
+    let (_, a3, l3) = fit_title(long, 5u64, 7u64)
+    assert a3 == 5u64 && l3 == 7u64
+    // ...and one the cut removed is dropped rather than drawn off the end.
+    let (_, a4, l4) = fit_title(long, 58u64, 4u64)
+    assert a4 == 0u64 && l4 == 0u64
+}
+
+test "cutting a title never splits a character" {
+    // 60 two-byte characters: every odd byte offset is mid-character, so a
+    // naive cut at TITLE_CAP would trap when the slice is taken.
+    let wide = ""
+    let i: u64 = 0u64
+    while i < 60u64 {
+        wide = "${wide}é"
+        i += 1u64
+    }
+    let (t, _, _) = fit_title(wide, 0u64, 0u64)
+    // It cut, and the result is a real string we can measure.
+    assert t.len() < wide.len()
+    assert t.ends_with("…")
 }
 
 test "the height never changes with the selection, and always fits what is drawn" {

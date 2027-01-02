@@ -178,10 +178,14 @@ priv fn match_hit(query: str, it: quick.catalog.Item) -> Option<Hit> {
     // merely named "Wifi" matched as a prefix and buried it — searching "wifi"
     // returned nine files and no settings at all.
     //
-    // No highlight range: the offsets index `name`, and squashing moved them.
-    if it.squashed == query { return .Some(Hit { tier: T_EXACT, at: 0u64, len: 0u64 }) }
+    // The range is mapped back through the squash, not dropped. Leaving it at
+    // zero meant the BEST match was the only row with no highlight: searching
+    // `wifi` bolded `Wifi`, `wifi_demo_out` and `WIFI_DEMO_GUIDE.md` while
+    // `Wi-Fi` — the settings pane everyone actually wanted — looked the least
+    // relevant thing on screen.
+    if it.squashed == query { return .Some(Hit { tier: T_EXACT, at: 0u64, len: unsquashed_len(name, query.len()) }) }
     if name.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: query.len() }) }
-    if it.squashed.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: 0u64 }) }
+    if it.squashed.starts_with(query) { return .Some(Hit { tier: T_PREFIX, at: 0u64, len: unsquashed_len(name, query.len()) }) }
     let w = word_prefix_at(name, query)
     if w != std.u64.MAX { return .Some(Hit { tier: T_WORD, at: w, len: query.len() }) }
     // Only a multi-character query may match an initialism; otherwise every
@@ -523,6 +527,39 @@ priv fn narrow(query: str, items: [quick.catalog.Item], prev: [u64], limit: u64)
 /// query's match set is *nothing* by convention, not everything, so narrowing
 /// from it would return nothing forever — which is exactly what happened the
 /// first time this shipped.
+/// How many bytes of `name` the first `squashed_len` squashed bytes cover.
+///
+/// `squash` drops spaces, `-`, `_` and `.`, so a run measured against the
+/// squashed form is shorter than the same run in the original: `wifi` is four
+/// squashed bytes but five of `wi-fi`. Walking the original and counting only
+/// the bytes squash would have kept recovers the real span.
+pub fn unsquashed_len(name: str, squashed_len: u64) -> u64 {
+    if squashed_len == 0u64 { return 0u64 }
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        i += 1u64
+        if c == 32u8 || c == 45u8 || c == 95u8 || c == 46u8 { continue }
+        kept += 1u64
+        if kept == squashed_len { return i }
+    }
+    name.len()
+}
+
+test "a squashed run maps back to the span it covers in the original" {
+    // The case that started it: `wifi` is 4 squashed bytes, `wi-fi` is 5.
+    assert unsquashed_len("wi-fi", 4u64) == 5u64
+    assert unsquashed_len("wifi", 4u64) == 4u64
+    // Separators inside and before the end are all skipped.
+    assert unsquashed_len("visual studio code", 12u64) == 13u64
+    assert unsquashed_len("date_time", 8u64) == 9u64
+    // A zero-length run stays zero, and an over-long one stops at the end.
+    assert unsquashed_len("wi-fi", 0u64) == 0u64
+    assert unsquashed_len("wi-fi", 99u64) == 5u64
+    assert unsquashed_len("", 3u64) == 0u64
+}
+
 /// Whether a query is asking about paths rather than names.
 ///
 /// A query starting with `/` or `~/` is a path, and nothing else is. Files are
