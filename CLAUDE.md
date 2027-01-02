@@ -3,10 +3,12 @@
 Ctrl+Space opens a borderless search panel. Searches apps, GNOME settings
 panes, files and folders, and evaluates a calculator. GNOME 46 on X11.
 
-There is NO shell-command search: `catalog.Kind.Command` is constructed only
-in tests, and `$PATH` is read solely to validate `TryExec`. Likewise
-`apps.system_items` (lock/log out/suspend) has no caller outside its own test.
-See docs/launcher-feature-matrix.md.
+Both claims that used to live here are now FALSE and have been removed:
+`catalog.Kind.Command` is constructed in production (`main.blood`: the `>` row,
+`activate`, `term_here`), and `apps.system_items` is called on every panel open
+from `build_index` and `rescan_apps`. `$PATH` is still only read to validate
+`TryExec` — there is no `$PATH` *browsing*, so a bare `htop` finds nothing; you
+type `> htop`. See docs/launcher-feature-matrix.md.
 
 ## Toolchain paths
 

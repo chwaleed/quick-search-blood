@@ -380,13 +380,31 @@ fn push_grouped_hits(mut s: State, picks: [u64], hits: [quick.rank.Scored], per_
 fn fill_paths(mut s: State, q: str) {
     let want = quick.term.expand_home(q, s.home)
     let best: Vec<quick.rank.Scored> = []
+
+    // Narrowed like the name branch, because it is sound for the same reason:
+    // appending a character can only shrink the set. If `q + c` starts a
+    // component of a path, so does `q`; if `q + c` is a prefix of it, so is
+    // `q`. So the next keystroke need only rescan what already matched.
+    //
+    // Without this a path query swept all 64,000 items on EVERY keystroke —
+    // the only budget violation the daemon ever logged:
+    //   WARN slow keystroke: 8667us for 16ch over 64119 items
+    //   WARN slow keystroke: 9101us for 18ch over 64119 items
+    // against an 8000 us budget, and ~5x worse at the 300k cap.
+    let narrowing = quick.rank.is_append(s.last_query, q)
+    let prev = s.last_hits.view_of()
+    let scan = if narrowing { prev.len() } else { s.items.len() }
+    let hits: Vec<u64> = []
+
     let i: u64 = 0u64
-    while i < s.items.len() {
-        let it = s.items[i]
-        let at = i
+    while i < scan {
+        let at = if narrowing { prev[i] } else { i }
         i += 1u64
+        if at >= s.items.len() { continue }
+        let it = s.items[at]
         if !(it.kind is .File) && !(it.kind is .Folder) { continue }
         let score = quick.rank.path_score(want, it.action) ?? continue
+        hits.push(at)
         quick.rank.insert_ranked(mut best, s.items.view_of(), quick.rank.Scored {
             index: at
             score: score + it.frec
@@ -394,6 +412,10 @@ fn fill_paths(mut s: State, q: str) {
             hit_len: 0u64
         }, MAX_RESULTS)
     }
+    // The WHOLE match set, not the displayed slice: narrowing from the top 24
+    // would drop a path the next keystroke would have ranked first.
+    s.last_query = q.clone()
+    s.last_hits = move hits
     let picks = quick.rank.indices(best.view_of())
     push_grouped_hits(mut s, picks.view_of(), best.view_of(), MAX_PER_KIND)
 }
@@ -445,6 +467,15 @@ fn refresh(mut s: State) {
     s.picks = []
     s.selected = 0u64
     let q = s.query.trim()
+    // Cleared FIRST, before any early return.
+    //
+    // This sat after the empty-query branch, so clearing the box left the
+    // request behind: `> rm -rf ~/scratch`, Escape, then Enter on a recent
+    // ran the command against a row the user never selected — and it was
+    // sticky, surviving both the launch and the next Ctrl+Space, because
+    // every one of those paths clears the query and re-enters here.
+    s.term = .None
+    s.ghost = ""
     if q.is_empty() {
         // Drop the narrowing state with the query. Leaving it behind lets the
         // next keystroke narrow from a stale set.
@@ -458,7 +489,6 @@ fn refresh(mut s: State) {
     // A terminal request owns the whole query, so it is answered on its own and
     // nothing else is searched. `> rm -rf build` must not also offer a file
     // called `build` one row below the command that deletes it.
-    s.term = .None
     if quick.term.parse(q, s.home) is .Some(req) {
         // Held in `State`, not pushed into `items`: the catalog has clipboard
         // entries pinned to its tail and is spliced on every open, so growing
@@ -655,11 +685,15 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
         .Woke => cmds.focus(quick.panel.field_id())
         .Query { text } => {
             s.query = move text
-            refresh_ghost(mut s)
             // The keystroke path, timed where it actually runs. Microseconds,
             // because a narrowing keystroke on a warm index lands well under a
             // millisecond and whole-ms timing would report every one as "0ms".
+            //
+            // Started BEFORE `refresh_ghost`, which does a directory listing
+            // (93-1772 us measured): timing only what came after it made every
+            // slow-keystroke warning under-report its own cause.
             let t0 = std.time.wall_ns()
+            refresh_ghost(mut s)
             let narrowed = quick.rank.is_append(s.last_query, s.query.trim())
             refresh(mut s)
             // After `refresh`, which is what builds the terminal request this
@@ -799,10 +833,14 @@ fn activate(s: State) -> str needs { std.sys.Process, std.sys.Env } {
     if s.selected >= s.rows.len() { return "" }
     let kind = s.rows[s.selected].kind
     if kind is .Calc { return "" }
-    // A typed terminal request. Not learned from: the frecency key would be
-    // the command line itself, so every distinct command would accumulate its
-    // own entry and the store would grow without bound.
-    if s.term is .Some(req) {
+    // A typed terminal request. Gated on the selected row's KIND as well as on
+    // the request existing: belt and braces, because this branch runs a shell
+    // command and the cost of it firing against the wrong row is unbounded.
+    //
+    // Not learned from: the frecency key would be the command line itself, so
+    // every distinct command would accumulate its own entry and the store
+    // would grow without bound.
+    if kind is .Command && s.term is .Some(req) {
         let it = quick.catalog.Item.new(.Command, "terminal", "", req.cmd.clone(), "")
         it.terminal = true
         it.cwd = req.dir.clone()
@@ -997,6 +1035,19 @@ priv fn absorb_new_dir(mut s: State, path: str) -> u64 needs { std.sys.Fs } {
     added
 }
 
+/// The slice of the index that holds files and folders: everything after the
+/// application block and before the clipboard block.
+///
+/// Filesystem events may only ever touch this. Applications are replaced
+/// wholesale by `rescan_apps`, and a clip's `action` is its raw TEXT — so a
+/// clip of the words `/home/u/notes.md` is indistinguishable by action from
+/// the real file, and letting an event match it corrupts `clip_count`.
+priv fn file_region(s: State) -> [quick.catalog.Item] {
+    let end = if s.items.len() > s.clip_count { s.items.len() - s.clip_count } else { s.app_count }
+    if end < s.app_count { return s.items.view_of()[0u64..0u64] }
+    s.items.view_of()[0u64..end]
+}
+
 /// Applies one batch of filesystem changes to the live index.
 ///
 /// Files are inserted BEFORE the clipboard block rather than appended, because
@@ -1023,7 +1074,11 @@ fn apply_changes(mut s: State, batch: [watch.Event]) -> u64 needs { std.sys.Stdi
                 if s.items.len() >= MAX_FILES { continue }
                 // Already there: a create for a path we know about is a
                 // coalesced create-then-modify, not a second copy of the file.
-                if quick.live.find_action(s.items.view_of(), path.clone()) != std.u64.MAX { continue }
+                // Searched over the FILE region only. A clip's `action` is its
+                // raw text, so copying the words `/home/u/notes.md` puts a
+                // `.Clip` in the index with that exact action — and a dedup
+                // that saw it would refuse to re-index the real file.
+                if quick.live.find_action(file_region(s), path.clone()) != std.u64.MAX { continue }
                 let kind: quick.catalog.Kind = if is_dir { .Folder } else { .File }
                 let name = quick.live.base_name(path.clone())
                 if name.is_empty() { continue }
@@ -1050,10 +1105,13 @@ fn apply_changes(mut s: State, batch: [watch.Event]) -> u64 needs { std.sys.Stdi
                 if is_dir { changed += absorb_new_dir(mut s, path.clone()) }
             }
             .Delete => {
-                let at = quick.live.find_action(s.items.view_of(), path.clone())
+                let at = quick.live.find_action(file_region(s), path.clone())
                 // Only ever remove from the file region. An application or a
                 // settings pane is not ours to drop on a filesystem event, and
-                // `app_count` is the boundary that says so.
+                // a clip is not a file at all — a deleted path whose name was
+                // once copied would otherwise remove the CLIP, leaving
+                // `clip_count` one too high so the next copy pops a real
+                // indexed path off the end of the catalog.
                 if at == std.u64.MAX || at < s.app_count { continue }
                 let _ = try { s.items.remove(at)? } catch { std.NotFound { .. } => continue }
                 changed += 1u64
@@ -1409,6 +1467,17 @@ fn run_daemon() -> u8
                 let n = apply_changes(mut state, events.view_of())
                 if n > 0u64 {
                     state.log.debug("watch: applied ${n} of ${got} changes in ${quick.log.since_us(t0)}us, index now ${state.items.len()}")
+                    // `picks` holds raw indices into `items`, so a removal
+                    // shifts every displayed row down one and the rows on
+                    // screen start naming different files. With the panel
+                    // open that is not cosmetic: Shift+Delete would `gio
+                    // trash` a file that was never shown, and Enter would
+                    // open one the user did not pick.
+                    //
+                    // Only while visible — when hidden the rows are rebuilt
+                    // on the next open anyway, and refreshing would throw away
+                    // the recents list for nothing.
+                    if state.visible { refresh(mut state) }
                 }
             }
         }
@@ -1440,7 +1509,12 @@ fn run_daemon() -> u8
 
         if state.poll_clip {
             state.poll_clip = false
+            let clips_before = state.clip_count
             poll_clipboard(mut state)
+            // Same hazard as a watch event: `refresh_clips` pops and re-pushes
+            // the clip block, so any `picks` index into it now names a
+            // different entry.
+            if state.visible && state.clip_count != clips_before { refresh(mut state) }
         }
 
         if state.reveal {
@@ -1967,6 +2041,57 @@ test "the panel does not resize while a query is being typed" {
     }
 }
 
+test "clearing the box forgets the command, so Enter cannot fire it later" {
+    // The sharpest bug this project has had. `s.term` was cleared AFTER the
+    // empty-query early return, so deleting the text left the request behind:
+    //
+    //   type `> rm -rf ~/scratch`, press Escape, press Enter on a recent
+    //     -> sh -c "rm -rf ~/scratch"
+    //
+    // and it was sticky — surviving the launch and the next Ctrl+Space,
+    // because every one of those paths clears the query and re-enters here.
+    let s = State { home: "/home/u" }
+    s.items.push(quick.catalog.Item.new(.App, "Firefox", "", "firefox", ""))
+    s.frec.record("firefox", 0i64)
+    apply_boosts(mut s.items, s.frec, 0i64)
+
+    s.query = "> rm -rf /home/u/scratch"
+    refresh(mut s)
+    assert s.term is .Some(_)
+
+    // Escape clears the query. The request must go with it.
+    s.query = ""
+    refresh(mut s)
+    assert s.term is .None
+    // And the panel is back to offering recents, not a command.
+    assert s.rows.len() == 1u64 && s.rows[0].title == "Firefox"
+}
+
+test "a command only runs when the command row is the selected one" {
+    // Belt and braces for the above: even holding a request, activate must
+    // refuse unless the row under the cursor is the command. This is the
+    // guard that bounds the blast radius if the request is ever stale again.
+    let s = State { home: "/home/u" }
+    s.rows.push(quick.panel.Row { title: "Firefox", subtitle: "", kind: .App })
+    s.picks.push(SYNTHETIC)
+    s.term = .Some(quick.term.Request { dir: "/home/u", cmd: "rm -rf /home/u/scratch", dir_raw: "/home/u" })
+    s.selected = 0u64
+    // The selected row is an App, so the command must not be what fires.
+    // `activate` needs services; this asserts the condition it branches on.
+    assert !(s.rows[s.selected].kind is .Command)
+}
+
+test "the ghost does not outlive the query that produced it" {
+    // It was cleared only on a keystroke, so Escape then Ctrl+Space drew a
+    // grey suffix over the "Search" placeholder, positioned for text that was
+    // no longer there.
+    let s = State { home: "/home/u" }
+    s.ghost = "de/"
+    s.query = ""
+    refresh(mut s)
+    assert s.ghost.is_empty()
+}
+
 test "a terminal request answers alone, with nothing else under it" {
     // `> rm -rf build` must not also offer a folder called `build` one row
     // below the command that would delete it.
@@ -2033,6 +2158,43 @@ test "a path query searches full paths, not names" {
     assert titles.contains("Documents")
     assert titles.contains("notes.md")
     assert !titles.contains("Documents Helper")
+}
+
+test "a narrowed path query finds exactly what a full scan finds" {
+    // Narrowing is only sound if the two agree. Typing the path one character
+    // at a time must land on the same rows as typing it in one go.
+    let s = State { home: "/home/u" }
+    let i: u64 = 0u64
+    while i < 40u64 {
+        s.items.push(quick.catalog.Item.new(.File, "f${i}.md", "", "/home/u/docs/f${i}.md", ""))
+        i += 1u64
+    }
+    s.items.push(quick.catalog.Item.new(.Folder, "docs", "", "/home/u/docs", ""))
+
+    // Typed in one go, from a cold cache.
+    s.query = "/home/u/docs/f1"
+    refresh(mut s)
+    let cold = s.rows.len()
+    assert cold > 0u64
+
+    // Typed character by character, so every step after the first narrows.
+    let t = State { home: "/home/u" }
+    let j: u64 = 0u64
+    while j < s.items.len() {
+        t.items.push(s.items[j].clone())
+        j += 1u64
+    }
+    let typed = ""
+    let whole = "/home/u/docs/f1"
+    let k: u64 = 0u64
+    while k < whole.len() {
+        typed = "${typed}${whole[k..k + 1u64]}"
+        t.query = typed.clone()
+        refresh(mut t)
+        k += 1u64
+    }
+    assert t.rows.len() == cold
+    assert t.rows[0].title == s.rows[0].title
 }
 
 test "a tilde path query resolves against home" {

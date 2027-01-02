@@ -293,18 +293,6 @@ pub fn Scored.of(q: Query, index: u64, it: quick.catalog.Item) -> Option<Scored>
     .Some(Scored { index, score: min_tier + within + weight_of(it), hit_at: at, hit_len: len })
 }
 
-/// The matched run as individual byte offsets, for the renderer's highlight
-/// pass. Empty when there is nothing worth highlighting.
-pub fn hit_offsets(s: Scored) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let i: u64 = 0u64
-    while i < s.hit_len {
-        out.push(s.hit_at + i)
-        i += 1u64
-    }
-    out
-}
-
 /// Orders two results. Total and deterministic: equal scores fall back to the
 /// shorter title and then to the title itself, so nothing can swap places
 /// between keystrokes. Expert users type and press Enter without reading, so a
@@ -1049,8 +1037,6 @@ test "the matched run comes back with the score" {
     let it = quick.catalog.Item.new(.App, "Visual Studio Code", "", "code", "")
     let pre = Scored.of(Query.of("vis"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
     assert pre.hit_at == 0u64 && pre.hit_len == 3u64
-    assert hit_offsets(pre).len() == 3u64
-    assert hit_offsets(pre)[0] == 0u64 && hit_offsets(pre)[2] == 2u64
 
     // A word-start hit reports the word's offset, so "stu" underlines "Stu".
     let mid = Scored.of(Query.of("stu"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
@@ -1064,7 +1050,6 @@ test "the matched run comes back with the score" {
     // single-byte runs across the row.
     let seq = Scored.of(Query.of("vsd"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
     assert seq.hit_len == 0u64
-    assert hit_offsets(seq).is_empty()
     let ini = Scored.of(Query.of("vsc"), 0u64, it) ?? Scored { index: 0u64, score: 0i64 }
     assert ini.hit_len == 0u64
 }

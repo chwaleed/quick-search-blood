@@ -73,10 +73,11 @@ pub fn shell_quote(s: str) -> str {
     "'${s}'"
 }
 
-/// `autostart_body` emits `Exec=` as one `.desktop` line and a keybinding
-/// command cannot span lines, so a newline in `exe` would inject further
-/// `.desktop` keys. Refuse instead of writing a corrupt entry. An empty `exe`
-/// is what `main` passes when `std.os.self_path` failed.
+/// A `.desktop` `Exec=` and the systemd unit's `ExecStart=` are each one line,
+/// and a keybinding command cannot span lines, so a newline in `exe` would
+/// inject further keys into whichever file it lands in. Refuse instead of
+/// writing a corrupt entry. An empty `exe` is what `main` passes when
+/// `std.os.self_path` failed.
 pub fn valid_exe(exe: str) -> bool {
     // `'` and `\` are refused rather than escaped: see `shell_quote`. A
     // backslash is the same failure with no apostrophe involved — `\q` in
@@ -229,11 +230,6 @@ pub fn unit_body(exe: str) -> str {
 
 pub fn unit_path(home: str) -> str {
     "${home}/.config/systemd/user/quick.service"
-}
-
-/// The autostart entry that starts the daemon at login.
-pub fn autostart_body(exe: str) -> str {
-    "[Desktop Entry]\nType=Application\nName=quick\nComment=Spotlight-style launcher\nExec=${shell_quote(exe)} daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n"
 }
 
 pub fn autostart_path(home: str) -> str {
@@ -686,18 +682,14 @@ test "a path with a space survives the unit file too" {
     assert unit_body("/home/u/My Tools/quick").contains("ExecStart='/home/u/My Tools/quick' daemon")
 }
 
-test "the autostart entry launches the daemon and stays hidden" {
-    let body = autostart_body("/usr/bin/quick")
-    assert body.contains("Exec='/usr/bin/quick' daemon")
-    assert body.contains("NoDisplay=true")
-    assert body.starts_with("[Desktop Entry]")
+test "the old autostart path is still known, for removing it" {
+    // The entry is no longer WRITTEN — `install` uses a systemd unit — but the
+    // path is still needed to clean up an install that predates the switch.
     assert autostart_path("/home/x") == "/home/x/.config/autostart/quick.desktop"
 }
 
 test "a path with a space survives shell parsing" {
     assert shell_quote("/home/u/My Tools/quick") == "'/home/u/My Tools/quick'"
-    let body = autostart_body("/home/u/My Tools/quick")
-    assert body.contains("Exec='/home/u/My Tools/quick' daemon")
 }
 
 test "a path needing escapes is refused, not escaped" {
@@ -713,7 +705,6 @@ test "a path needing escapes is refused, not escaped" {
     // An ordinary path still installs, quoted against spaces.
     assert valid_exe("/home/u/my apps/quick")
     assert shell_quote("/home/u/my apps/quick") == "'/home/u/my apps/quick'"
-    assert autostart_body("/home/u/my apps/quick").contains("Exec='/home/u/my apps/quick' daemon")
 }
 
 test "a newline or empty executable path is refused outright" {
