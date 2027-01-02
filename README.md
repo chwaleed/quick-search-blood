@@ -1,17 +1,27 @@
-<img src="docs/media/icon.png" alt="" width="104" align="left">
+<!--
+  The logo is CENTRED, never floated. With `align="left"` GitHub starts the
+  <h1> box beside the image, and GitHub's own stylesheet draws a bottom border
+  on every <h1> — so that rule ran straight through the middle of the icon.
+  Nothing floats here, so nothing can cut across it.
+-->
+<p align="center">
+  <img src="docs/media/icon.png" alt="" width="116">
+</p>
 
-# quick
+<h1 align="center">quick</h1>
 
-A Spotlight-style launcher for GNOME on X11.
+<p align="center">
+  A Spotlight-style launcher for GNOME on X11.<br>
+  Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere, type a few letters, press <kbd>Enter</kbd>.
+</p>
 
-Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere. A search panel appears. Type a
-few letters, press <kbd>Enter</kbd>. That's it.
+<p align="center">
+  <a href="https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml"><img src="https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-GNOME%20%2F%20X11-lightgrey" alt="Platform: GNOME / X11">
+</p>
 
-![The quick panel, searching "blue"](docs/media/panel.png)
-
-[![CI](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/chwaleed/quick-search-blood/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Platform: GNOME / X11](https://img.shields.io/badge/platform-GNOME%20%2F%20X11-lightgrey)
+![The quick panel: typing "blue" matches the Bluetooth settings pane, three files and two applications, grouped by kind](docs/media/panel.png)
 
 ---
 
