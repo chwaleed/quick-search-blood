@@ -3,7 +3,7 @@
 /// Everything that decides *what* to run is pure: `argv_of` splits a command
 /// line, `web_url` builds a search URL, `plan` turns an item plus the one
 /// environment choice it depends on into the exact argv, `clipboard_text` says
-/// what Ctrl+C should hold, and `reason` turns a spawn failure into the row
+/// what Ctrl+Insert should hold, and `reason` turns a spawn failure into the row
 /// text. `launch` is then only the spawn, so §9 of the design is asserted as
 /// data without a display, a shell or a child process anywhere near the tests.
 ///
@@ -132,7 +132,7 @@ pub fn reveal_argv(path: str) -> Vec<str> {
 
 /// The text to copy for an item. Empty when copying makes no sense.
 ///
-/// Ctrl+C hands this to the panel's own X11 CLIPBOARD owner, so there is no
+/// Ctrl+Insert hands this to the panel's own X11 CLIPBOARD owner, so there is no
 /// argv and no `xclip`: an earlier `copy_path_argv` shelled out to
 /// `sh -c 'printf %s "$1" | xclip ...'`, which meant a copy only worked when
 /// `xclip` happened to be installed and left a stray process holding the
