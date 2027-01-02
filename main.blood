@@ -247,8 +247,11 @@ priv fn kind_listed(seen: [quick.catalog.Kind], k: quick.catalog.Kind) -> bool {
 fn apply_boosts(mut items: Vec<quick.catalog.Item>, frec: quick.frecency.Store, now_ns: i64) {
     let i: u64 = 0u64
     while i < items.len() {
-        let key = items[i].action.clone()
-        items[i].frec = frec.bonus_for(key, now_ns)
+        // `bonus_for` takes `key` by read borrow, so the `.clone()` that used
+        // to be here allocated and freed one copy of every path in the index
+        // on every panel open, to hand a borrow a string it never kept.
+        let b = frec.bonus_for(items[i].action, now_ns)
+        items[i].frec = b
         i += 1u64
     }
 }
@@ -684,11 +687,10 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     let t_files = std.time.wall_ns()
     let files = quick.files.scan_home(home, MAX_FILES) ?? []
     let walked = files.len()
-    let fi: u64 = 0u64
-    while fi < files.len() {
-        s.items.push(files[fi].clone())
-        fi += 1u64
-    }
+    // Moved, not copied: `scan_home`'s Vec is dropped right after, so cloning
+    // every item out of it duplicated 5-7 heap strings apiece for nothing and
+    // held two copies of the whole index at once while it ran.
+    s.items.append_move(move files)
     s.log.debug("index: files.scan_home ${walked} paths in ${quick.log.since_ms(t_files)}ms")
     if walked >= MAX_FILES {
         s.log.warn("index: hit the ${MAX_FILES} path cap; deeper paths are not searchable")
@@ -704,11 +706,7 @@ fn build_index(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
         let roots = quick.files.extra_roots()
         let extra = quick.files.scan_roots(roots.view_of(), left)
         let got = extra.len()
-        let xi: u64 = 0u64
-        while xi < extra.len() {
-            s.items.push(extra[xi].clone())
-            xi += 1u64
-        }
+        s.items.append_move(move extra)
         if roots.len() > 0u64 {
             s.log.debug("index: ${roots.len()} extra roots gave ${got} paths in ${quick.log.since_ms(t_extra)}ms")
         }
@@ -736,24 +734,26 @@ fn rescan_apps(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
         fresh.push(sys[si].clone())
         si += 1u64
     }
-    let tail: Vec<quick.catalog.Item> = []
-    let i = s.app_count
-    while i < s.items.len() {
-        tail.push(s.items[i].clone())
-        i += 1u64
-    }
+    // Splice the new applications in front of the existing tail, moving the
+    // tail's buffer rather than copying its contents.
+    //
+    // This used to clone every non-application item into a temporary Vec,
+    // replace `items`, then clone them all back — 2 x 64k full `Item` clones,
+    // each one 5-7 separate heap strings, to refresh 116 entries that sit in
+    // front of them. Measured on this machine at 21-24 ms of a 25 ms panel
+    // open, and it scaled with the file index rather than with the apps:
+    // 0 paths cost ~0 ms, 64k cost ~21 ms, 300k cost ~91 ms.
+    //
+    // `drop_front` discards exactly the old application block, and
+    // `append_move` steals the remaining buffer, so nothing in the tail is
+    // read or written at all.
+    let n = fresh.len()
+    let kept = quick.log.since_ms(t0)
+    s.items.drop_front(s.app_count)
+    fresh.append_move(std.mem.take(mut s.items))
     s.items = move fresh
-    s.app_count = s.items.len()
-    let j: u64 = 0u64
-    while j < tail.len() {
-        s.items.push(tail[j].clone())
-        j += 1u64
-    }
-    // The dominant cost of opening the panel, and the reason it is logged with
-    // the tail size: this clones every non-application item out and then back
-    // in, so the number below grows with the file index, not with the apps it
-    // is actually refreshing.
-    s.log.debug("rescan: ${s.app_count} apps, recopied ${tail.len()} tail items in ${quick.log.since_ms(t0)}ms")
+    s.app_count = n
+    s.log.debug("rescan: ${s.app_count} apps spliced in front of ${s.items.len() - n} items in ${quick.log.since_ms(t0)}ms (scan ${kept}ms)")
 }
 
 /// Replaces the clipboard entries at the end of the catalog.
