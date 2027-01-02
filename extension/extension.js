@@ -80,6 +80,10 @@ class QuickButton extends PanelMenu.Button {
             icon_name: 'quick-symbolic',
             fallback_icon_name: 'system-search-symbolic',
             style_class: 'system-status-icon',
+            // Pinned rather than left to the stylesheet. `system-status-icon`
+            // normally sets this, but when it did not the icon was laid out
+            // with almost no height and drew as a 2px sliver in the panel.
+            icon_size: 16,
         }))
 
         this._openItem = new PopupMenu.PopupMenuItem('Open')

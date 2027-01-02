@@ -254,6 +254,7 @@ but nothing reaches is marked absent, because to you it is.
 How it's built, why it's structured that way, and how to work on it:
 
 - [`docs/architecture.md`](docs/architecture.md) — the modules and the design decisions
+- [`tools/make_icon.py`](tools/make_icon.py) — the icons are generated, not drawn. Run it to change them; [`docs/media/icon-construction.png`](docs/media/icon-construction.png) shows the keylines
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — building, testing, house style
 - [`docs/design/panel.html`](docs/design/panel.html) — the visual spec, with contrast measured from the live DOM
 
