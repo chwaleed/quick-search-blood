@@ -658,6 +658,10 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.S
                 if !(k is .Calc) && !(k is .Web) {
                     s.query = s.rows[s.selected].title.clone()
                     refresh(mut s)
+                    // Logged because this path does NOT go through `.Query`,
+                    // so without it a Tab leaves no trace and the feature
+                    // looks dead in the log while working on screen.
+                    s.log.debug("complete: query is now \"${s.query}\", ${s.rows.len()} rows")
                 }
             }
         }
