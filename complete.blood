@@ -219,48 +219,14 @@ pub fn complete(partial: str, home: str) -> str needs { std.sys.Fs } {
     "${head}${shared}"
 }
 
-/// Just the text completion would ADD, for showing as dim ghost text after
-/// what the user typed. Empty when there is nothing certain to add.
-///
-/// Returned only when the completion is a case-SENSITIVE extension of the
-/// query. Matching is case-insensitive, so typing `~/down` completes to
-/// `~/Downloads/` — a correct completion, but not a suffix: showing `loads/`
-/// after `~/down` would render `~/downloads/`, a path that does not exist.
-/// Tab still fixes the case; the ghost just stays quiet rather than lying.
-pub fn suffix(partial: str, home: str) -> str needs { std.sys.Fs } {
-    let full = complete(partial.clone(), home.clone())
-    let typed = quick.term.expand_home(partial, home)
-    if full.len() <= typed.len() { return "" }
-    if !full.starts_with(typed) { return "" }
-    full[typed.len()..full.len()].clone()
-}
-
-test "the ghost is only ever the part that would be added" {
+test "completion fixes the case of what was typed" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h/Downloads")?
-        std.sys.Fs.make_dir_all("/h/code/app")?
-        std.sys.write_text("/h/notes.md", "x")?
-
-        assert suffix("/h/Down", "/h") == "loads/"
-        assert suffix("/h/not", "/h") == "es.md"
-        // A tilde query measures against the EXPANDED form, so the suffix is
-        // still just the tail and appending it to the typed text is correct.
-        assert suffix("~/Down", "/h") == "loads/"
-        // Nothing certain to add.
-        assert suffix("/h/zzz", "/h") == ""
-        assert suffix("/h/notes.md", "/h") == ""
-    }
-}
-
-test "the ghost stays silent when the completion would change the case" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/h/Downloads")?
-        // `down` completes to `Downloads/`, which is right — but it is not a
-        // SUFFIX of what was typed, and rendering `loads/` after `down` would
-        // show `/h/downloads/`, a path that does not exist.
-        assert suffix("/h/down", "/h") == ""
-        // Tab still completes it properly.
+        // Matching is case-insensitive and the bytes returned are the ones on
+        // disk, so Tab corrects `down` to `Downloads` rather than completing
+        // into a path that does not exist.
         assert complete("/h/down", "/h") == "/h/Downloads/"
+        assert complete("/h/Down", "/h") == "/h/Downloads/"
     }
 }
 
